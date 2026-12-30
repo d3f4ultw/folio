@@ -2,8 +2,9 @@ name: Test
 
 on:
   pull_request:
+    branches: [main]
   push:
-    branches: [main, master]
+    branches: [main]
 
 permissions:
   contents: read
@@ -13,23 +14,24 @@ jobs:
     name: Build and test
     runs-on: ubuntu-latest
     # The app ships as an Arch package built against Arch's Qt, so it's tested there.
-    container: archlinux:latest
+    container: archlinux@sha256:2ae190ae22928877ca9c8c3b6f4843db3462597fea2c376958402e05715f731c
     defaults:
       run:
         shell: bash
     steps:
-      - name: Install git for the checkout
-        run: pacman -Syu --noconfirm --needed git
+      - name: Install build and test dependencies
+        # Keep the media, archive, font and catalog test prerequisites explicit
+        run: >-
+          pacman -Syu --noconfirm --needed
+          base-devel cmake dbus git
+          fontconfig glib2 hicolor-icon-theme libarchive wayland xdg-utils zlib
+          qt6-base qt6-declarative qt6-imageformats qt6-multimedia
+          qt6-multimedia-ffmpeg qt6-svg qt6-wayland qt6-webengine
+          ffmpeg imagemagick jq poppler python ttf-dejavu ttf-liberation
 
-      - uses: actions/checkout@v4
-
-      - name: Install the package's dependencies
-        # The package lives in omarchy-pkgs, so its PKGBUILD is the one list of what the app needs and CI reads it rather than keeping a copy.
-        run: |
-          curl -fsSL "https://raw.githubusercontent.com/omacom/omarchy-pkgs/master/pkgbuilds/${{ github.event.repository.name }}/PKGBUILD" -o "$RUNNER_TEMP/PKGBUILD"
-          source "$RUNNER_TEMP/PKGBUILD"
-          deps=("${depends[@]}" "${makedepends[@]}" "${checkdepends[@]}")
-          pacman -S --noconfirm --needed base-devel cmake dbus "${deps[@]%%[<>=]*}"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up a user and a locale like a desktop's
         # Root can read any file, so tests about unreadable ones need an ordinary user, with a second group for tests that change a file's group; and the container generates no locale.
