@@ -29,6 +29,7 @@
 #include <cerrno>
 #include <cstring>
 #include <deque>
+#include <limits>
 #include <numeric>
 #include <optional>
 #include <set>
@@ -49,7 +50,7 @@ FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
     // burst to settle instead of relisting on every event.
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(250);
-    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this] {
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, [this](const QString &path) {
         if (m_path == recentPath()) {
             const QString file = recentFile();
             // Ignore migration lock churn when Folio's file still doesn't exist.
@@ -61,6 +62,8 @@ FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
             if (m_watcher.files().contains(desktop))
                 m_watcher.removePath(desktop);
         }
+        if (path.startsWith('/'))
+            invalidateFolderSizes(path, !m_watcher.directories().contains(path));
         m_debounce.start();
     });
     // Recents' file is replaced atomically on update, so it's watched again
@@ -77,11 +80,36 @@ FolderModel::FolderModel(QObject *parent) : QAbstractListModel(parent) {
     connect(this, &FolderModel::pathChanged, this, &FolderModel::expandableChanged);
     connect(this, &FolderModel::queryChanged, this, &FolderModel::expandableChanged);
     connect(this, &FolderModel::narrowChanged, this, &FolderModel::expandableChanged);
+    m_sizePump.setSingleShot(true);
+    m_sizeOrderTimer.setSingleShot(true);
+    m_sizeExpiry.setSingleShot(true);
+    m_sizeOrderTimer.setInterval(180);
+    connect(&m_sizePump, &QTimer::timeout, this, &FolderModel::pumpFolderSizes);
+    connect(&m_sizeOrderTimer, &QTimer::timeout, this, &FolderModel::commitFolderSizeOrder);
+    connect(&m_sizeExpiry, &QTimer::timeout, this, &FolderModel::expireFolderSizes);
+    connect(this, &QAbstractItemModel::modelReset, this, &FolderModel::syncFolderSizeRows);
+    connect(this, &QAbstractItemModel::rowsInserted, this, &FolderModel::syncFolderSizeRows);
+    connect(this, &QAbstractItemModel::rowsRemoved, this, &FolderModel::syncFolderSizeRows);
+    connect(this, &FolderModel::selectionChanged, this, &FolderModel::selectionSummaryChanged);
+    const auto refreshSelectionSummary = [this] {
+        if (m_selected.isEmpty() || m_selectionSummaryPending)
+            return;
+        m_selectionSummaryPending = true;
+        QTimer::singleShot(0, this, [this] {
+            m_selectionSummaryPending = false;
+            if (!m_selected.isEmpty())
+                emit selectionSummaryChanged();
+        });
+    };
+    connect(this, &FolderModel::countChanged, this, refreshSelectionSummary);
+    connect(this, &QAbstractItemModel::rowsRemoved, this, refreshSelectionSummary);
 }
 
 // Generations start at 1, so 0 stops any search or folder count still
 // running for this model.
 FolderModel::~FolderModel() {
+    m_sizeFirst = -1;
+    releaseFolderSizeRequests();
     *m_latest = 0;
     *m_latestCount = 0;
 }
@@ -139,7 +167,10 @@ bool FolderModel::sameListing(const QVector<Entry> &a, const QVector<Entry> &b) 
         if (a[i].path != b[i].path || a[i].size != b[i].size || a[i].modified != b[i].modified
             || a[i].isDir != b[i].isDir || a[i].kind != b[i].kind || a[i].mime != b[i].mime
             || a[i].name != b[i].name || a[i].extension != b[i].extension
-            || a[i].icon != b[i].icon || a[i].details != b[i].details || a[i].depth != b[i].depth)
+            || a[i].icon != b[i].icon || a[i].details != b[i].details || a[i].depth != b[i].depth
+            || a[i].folderInode != b[i].folderInode || a[i].folderDevice != b[i].folderDevice
+            || a[i].folderMount != b[i].folderMount
+            || a[i].folderChangedSeconds != b[i].folderChangedSeconds || a[i].folderChangedNanos != b[i].folderChangedNanos)
             return false;
     return true;
 }
@@ -164,7 +195,7 @@ void FolderModel::ensurePathIndex() const {
     m_pathIndex.clear();
     m_pathIndex.reserve(m_entries.size());
     for (int row = 0; row < m_entries.size(); ++row)
-        m_pathIndex.insert(m_entries[row].path, row);
+        m_pathIndex.insert(m_entries.at(row).key(), row);
     m_pathIndexDirty = false;
 }
 
@@ -192,10 +223,13 @@ QVariant FolderModel::data(const QModelIndex &index, int role) const {
     case MimeRole: return e.mime;
     case ExtensionRole: return e.extension;
     case ItemCountRole: return e.itemCount;
-    case SelectedRole: return m_selected.contains(e.path);
+    case SelectedRole: return m_selected.contains(e.key());
     case IconRole: return e.icon;
     case DepthRole: return e.depth;
-    case ExpandedRole: return m_expanded.contains(e.path);
+    case ExpandedRole: return m_expanded.contains(e.key());
+    case ArchiveIdRole: return e.archiveId;
+    case FolderSizeStateRole:
+    case FolderTotalBytesRole: return folderSizeData(e, role);
     }
     return {};
 }
@@ -206,6 +240,8 @@ QHash<int, QByteArray> FolderModel::roleNames() const {
         {ModifiedRole, "modified"}, {KindRole, "kind"}, {MimeRole, "mime"},
         {ExtensionRole, "extension"}, {ItemCountRole, "itemCount"}, {SelectedRole, "selected"},
         {IconRole, "icon"}, {DepthRole, "depth"}, {ExpandedRole, "expanded"},
+        {FolderSizeStateRole, "folderSizeState"}, {FolderTotalBytesRole, "folderTotalBytes"},
+        {ArchiveIdRole, "archiveId"},
     };
 }
 
@@ -258,15 +294,19 @@ void FolderModel::setPath(const QString &path, const QString &sort, bool folders
         emit foldersFirstChanged();
     }
     const QString clean = path.isEmpty() || isView(path) ? path : QDir::cleanPath(path);
-    if (clean != m_path)
+    if (clean != m_path || m_archive)
         setPath(clean);
     else if ((resort || groupChanged) && !m_parsing)
         reload();
 }
 
 void FolderModel::setQuery(const QString &query) {
-    if (query == m_query)
+    if (m_archive || query == m_query)
         return;
+    m_sizeListingCommitted = false;
+    releaseFolderSizeRequests();
+    m_folderSizes.clear();
+    m_sizeVisiblePaths.clear();
     m_query = query;
     // A search lists matches of its own, from every folder below.
     const bool clearedNarrow = !m_query.isEmpty() && !m_narrow.isEmpty();
@@ -362,8 +402,19 @@ void FolderModel::setFilter(const QStringList &filter) {
 
 void FolderModel::setPath(const QString &path) {
     const QString clean = path.isEmpty() || isView(path) ? path : QDir::cleanPath(path);
-    if (clean == m_path)
+    if (clean == m_path && !m_archive)
         return;
+    if (m_archive) {
+        m_archive.reset();
+        m_archiveRootRows.clear();
+        m_archiveRootSort.clear();
+        clearEntries();
+    }
+    m_sizeListingCommitted = false;
+    m_sizeOrderShown = false;
+    releaseFolderSizeRequests();
+    m_folderSizes.clear();
+    m_sizeVisiblePaths.clear();
     if (!m_watcher.directories().isEmpty())
         m_watcher.removePaths(m_watcher.directories());
     if (!m_watcher.files().isEmpty())
@@ -654,6 +705,12 @@ FolderModel::Entry entryFromStat(const QString &name, const QString &fullPath, c
     const bool brokenLink = st && S_ISLNK(st->st_mode);
     e.isDir = st && S_ISDIR(st->st_mode);
     e.size = brokenLink ? -1 : (!st || e.isDir) ? 0 : qint64(st->st_size);
+    if (e.isDir) {
+        e.folderInode = st->st_ino;
+        e.folderDevice = st->st_dev;
+        e.folderChangedSeconds = st->st_ctim.tv_sec;
+        e.folderChangedNanos = st->st_ctim.tv_nsec;
+    }
     if (st)
         e.modified = QDateTime::fromMSecsSinceEpoch(qint64(st->st_mtim.tv_sec) * 1000LL
                                                     + qint64(st->st_mtim.tv_nsec) / 1000000LL,
@@ -968,7 +1025,7 @@ QString FolderModel::typeName(const QString &mime) {
 
 QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidden, const QString &sort,
                                               QString *error, const std::function<bool()> &stop,
-                                              const QLocale &locale, bool foldersFirst) {
+                                              const QLocale &locale, bool foldersFirst, FolderSizes::Identity *identity) {
     if (path == recentPath()) {
         // Recents are always most recently used first; that's what they're for.
         return listRecent(recentFile(), showHidden, 200, stop);
@@ -987,6 +1044,8 @@ QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidd
     }
 
     const int dfd = ::dirfd(dir);
+    if (identity)
+        *identity = FolderSizes::identity(dfd);
     const QString prefix = absPath.endsWith(QLatin1Char('/')) ? absPath : absPath + QLatin1Char('/');
     // Extension-only matching: reading every file's header would make large
     // folders and network mounts crawl.
@@ -1005,7 +1064,13 @@ QVector<FolderModel::Entry> FolderModel::list(const QString &path, bool showHidd
         struct stat st;
         int linkError = 0;
         const bool ok = statEntry(dfd, raw, &st, &linkError);
-        entries.push_back(entryFromStat(name, prefix + name, ok ? &st : nullptr, mimes, linkError));
+        auto entry = entryFromStat(name, prefix + name, ok ? &st : nullptr, mimes, linkError);
+        if (entry.isDir) {
+            const auto id = FolderSizes::childIdentity(dfd, raw);
+            if (id.inode == entry.folderInode && id.device == entry.folderDevice)
+                entry.folderMount = id.mount;
+        }
+        entries.push_back(std::move(entry));
     }
     ::closedir(dir);
     sortEntries(entries, sort, locale, foldersFirst);
@@ -1947,6 +2012,10 @@ int FolderModel::itemCount(const QString &folder, bool showHidden, const std::fu
 }
 
 void FolderModel::reload() {
+    if (m_archive) {
+        reloadArchive();
+        return;
+    }
     if (m_path.isEmpty())
         return;
     const quint64 generation = ++m_generation;
@@ -1971,13 +2040,43 @@ void FolderModel::reload() {
     }
     m_shownQuery.clear();
     const auto latest = m_latest;
-    auto *watcher = new QFutureWatcher<std::tuple<QVector<Entry>, QString, QStringList, QHash<QString, QVector<Entry>>, QHash<QString, QString>>>(this);
+    using Listing = std::tuple<QVector<Entry>, QString, QStringList, QHash<QString, QVector<Entry>>,
+                               QHash<QString, QString>, FolderSizes::Identity>;
+    auto *watcher = new QFutureWatcher<Listing>(this);
     connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, generation] {
         watcher->deleteLater();
         if (generation != m_generation)
             return; // A newer listing replaced this one while it ran.
         m_staleClear.stop();
-        const auto [listed, error, trashDirs, open, unread] = watcher->result();
+        auto [listed, error, trashDirs, open, unread, sizeAnchor] = watcher->result();
+        const bool anchorChanged = m_sizeAnchor != sizeAnchor;
+        if (anchorChanged) {
+            releaseFolderSizeRequests();
+            m_folderSizes.clear();
+            m_sizeVisiblePaths.clear();
+        }
+        m_sizeAnchor = sizeAnchor;
+        m_sizeListingCommitted = error.isEmpty();
+        const bool preserveSizeOrder = m_sizeOrderShown && m_sort == "size" && !anchorChanged;
+        if (preserveSizeOrder) {
+            // Keep the applied sibling order while a reread updates metadata
+            // or admits new rows. Only the size commit may reorder them
+            const auto retainFolderOrder = [this](QVector<Entry> &siblings) {
+                auto first = siblings.begin(), last = siblings.end();
+                if (m_foldersFirst)
+                    last = std::find_if(first, last, [](const Entry &entry) { return !entry.isDir; });
+                else
+                    first = std::find_if(first, last, [](const Entry &entry) { return entry.isDir; });
+                std::stable_sort(first, last, [this](const Entry &left, const Entry &right) {
+                    const int a = indexOfPath(left.path);
+                    const int b = indexOfPath(right.path);
+                    return a >= 0 && (b < 0 || a < b);
+                });
+            };
+            retainFolderOrder(listed);
+            for (auto &siblings : open)
+                retainFolderOrder(siblings);
+        }
         // The folders opened in place, each with its items under it, and
         // those that can no longer be read closed.
         for (auto it = open.begin(); it != open.end(); ++it)
@@ -1990,9 +2089,12 @@ void FolderModel::reload() {
         // Unchanged (the usual case after showing a remembered listing):
         // leave the items alone, and only fill in folder counts still missing.
         const QVector<Entry> &shown = m_narrow.isEmpty() ? m_entries : m_listed;
-        const bool same = error == m_error && !shown.isEmpty() && sameListing(shown, entries);
-        if (!same)
+        const bool same = (!anchorChanged || m_sizeFirst < 0) && error == m_error
+                       && !shown.isEmpty() && sameListing(shown, entries);
+        if (!same) {
+            m_sizeOrderShown = preserveSizeOrder;
             setEntries(entries);
+        }
         pruneSelection();
         // Every drive's trash is watched while the trash is shown, as the home one is.
         for (const QString &dir : trashDirs.mid(1))
@@ -2001,6 +2103,7 @@ void FolderModel::reload() {
         setError(error);
         setLoading(false);
         emit loaded();
+        setFolderSizeRange(m_sizeFirst, m_sizeLast);
         if (error.isEmpty())
             remember();
         else
@@ -2014,10 +2117,11 @@ void FolderModel::reload() {
         // Finding the drives' trash looks over every mount, so it's done here,
         // off the window's thread.
         const QStringList trashDirs = isTrash(path) ? FileOps::trashDirs() : QStringList();
+        FolderSizes::Identity sizeAnchor;
         auto entries = isPluginView(path) ? listItems(items, query)
                      : isTrash(path) ? listTrash(trashDirs, query, showHidden, sort, overtaken, 1000, locale, filter, foldersFirst)
                      : path == recentPath() ? listRecent(recentXbel, showHidden, 200, overtaken)
-                     : list(path, showHidden, sort, &error, overtaken, locale, foldersFirst);
+                     : list(path, showHidden, sort, &error, overtaken, locale, foldersFirst, &sizeAnchor);
         const CompiledFilter compiledFilter(filter);
         if (!isPluginView(path) && !compiledFilter.empty)
             entries.removeIf([&](const Entry &entry) { return !compiledFilter.matches(entry); });
@@ -2038,13 +2142,15 @@ void FolderModel::reload() {
                 items.removeIf([&](const Entry &entry) { return !compiledFilter.matches(entry); });
             open.insert(folder, items);
         }
-        return std::make_tuple(entries, error, trashDirs, open, unread);
+        return std::make_tuple(entries, error, trashDirs, open, unread, sizeAnchor);
     }));
 }
 
 // Counts the folders shown over again: what a copy or a move put in one,
 // or took out of it, isn't a change to the folder that lists it.
 void FolderModel::recount() {
+    if (m_archive)
+        return;
     // While a listing is under way, m_entries may still belong to the folder
     // left behind; defer the recount until the listing lands instead.
     if (m_loading) {
@@ -2186,8 +2292,10 @@ QVariantMap FolderModel::get(int row) const {
         return {};
     const Entry &e = m_entries.at(row);
     QVariantMap map = toMap(e);
-    map.insert("selected", m_selected.contains(e.path));
-    map.insert("expanded", m_expanded.contains(e.path));
+    map.insert("selected", m_selected.contains(e.key()));
+    map.insert("expanded", m_expanded.contains(e.key()));
+    map.insert("folderSizeState", folderSizeData(e, FolderSizeStateRole));
+    map.insert("folderTotalBytes", folderSizeData(e, FolderTotalBytesRole));
     return map;
 }
 
@@ -2196,7 +2304,7 @@ QVariantMap FolderModel::toMap(const Entry &entry) {
         {"name", entry.name}, {"path", entry.path}, {"isDir", entry.isDir}, {"size", entry.size},
         {"modified", entry.modified}, {"kind", entry.kind}, {"mime", entry.mime},
         {"extension", entry.extension}, {"itemCount", entry.itemCount}, {"icon", entry.icon},
-        {"details", entry.details}, {"depth", entry.depth},
+        {"details", entry.details}, {"depth", entry.depth}, {"archiveId", entry.archiveId},
     };
 }
 
@@ -2219,8 +2327,8 @@ void FolderModel::pruneSelection() {
         return;
     QSet<QString> still;
     for (const Entry &e : std::as_const(m_entries))
-        if (m_selected.contains(e.path))
-            still.insert(e.path);
+        if (m_selected.contains(e.key()))
+            still.insert(e.key());
     if (still != m_selected) {
         m_selected = std::move(still);
         emit selectionChanged();
@@ -2255,14 +2363,14 @@ void FolderModel::setSelected(const QSet<QString> &paths) {
 }
 
 void FolderModel::selectOnly(int row) {
-    setSelected(row >= 0 && row < m_entries.size() ? QSet<QString>{m_entries[row].path} : QSet<QString>{});
+    setSelected(row >= 0 && row < m_entries.size() ? QSet<QString>{m_entries.at(row).key()} : QSet<QString>{});
 }
 
 void FolderModel::toggleSelected(int row) {
     if (row < 0 || row >= m_entries.size())
         return;
     QSet<QString> paths = m_selected;
-    const QString path = m_entries[row].path;
+    const QString path = m_entries.at(row).key();
     if (!paths.remove(path))
         paths.insert(path);
     setSelected(paths);
@@ -2275,7 +2383,7 @@ void FolderModel::selectRange(int from, int to, bool add) {
     to = qBound(0, to, int(m_entries.size()) - 1);
     QSet<QString> paths = add ? m_selected : QSet<QString>{};
     for (int row = qMin(from, to); row <= qMax(from, to); ++row)
-        paths.insert(m_entries[row].path);
+        paths.insert(m_entries.at(row).key());
     setSelected(paths);
 }
 
@@ -2283,14 +2391,14 @@ void FolderModel::selectRows(const QList<int> &rows) {
     QSet<QString> paths;
     for (int row : rows)
         if (row >= 0 && row < m_entries.size())
-            paths.insert(m_entries[row].path);
+            paths.insert(m_entries.at(row).key());
     setSelected(paths);
 }
 
 void FolderModel::selectAll() {
     QSet<QString> paths;
     for (const Entry &e : m_entries)
-        paths.insert(e.path);
+        paths.insert(e.key());
     setSelected(paths);
 }
 
@@ -2299,14 +2407,41 @@ void FolderModel::clearSelection() {
 }
 
 bool FolderModel::isSelected(int row) const {
-    return row >= 0 && row < m_entries.size() && m_selected.contains(m_entries[row].path);
+    return row >= 0 && row < m_entries.size() && m_selected.contains(m_entries.at(row).key());
+}
+
+QVariantMap FolderModel::selectionSummary() const {
+    int count = 0;
+    int sized = 0;
+    qint64 bytes = 0;
+    bool overflow = false;
+    if (!m_selected.isEmpty()) {
+        ensurePathIndex();
+        for (const QString &key : m_selected) {
+            const auto row = m_pathIndex.constFind(key);
+            if (row == m_pathIndex.cend())
+                continue;
+            ++count;
+            const Entry &entry = m_entries.at(*row);
+            if (entry.isDir || entry.kind == QStringLiteral("item") || entry.size < 0)
+                continue;
+            ++sized;
+            if (entry.size > std::numeric_limits<qint64>::max() - bytes)
+                overflow = true;
+            else
+                bytes += entry.size;
+        }
+    }
+    return {{QStringLiteral("count"), count},
+            {QStringLiteral("bytes"), sized > 0 && !overflow ? bytes : qint64(-1)},
+            {QStringLiteral("complete"), sized == count && !overflow}};
 }
 
 QStringList FolderModel::selectedPaths() const {
     // In the folder's order, not the order they were picked in.
     QStringList paths;
     for (const Entry &e : m_entries)
-        if (m_selected.contains(e.path))
+        if (!e.path.isEmpty() && m_selected.contains(e.key()))
             paths << e.path;
     return paths;
 }
@@ -2397,7 +2532,8 @@ void FolderModel::insertFound(const QVector<Entry> &found) {
 }
 
 bool FolderModel::expandable() const {
-    return !m_path.isEmpty() && !isView(m_path) && !isTrash(m_path) && m_query.isEmpty() && m_narrow.isEmpty();
+    return (m_archive || (!m_path.isEmpty() && !isView(m_path) && !isTrash(m_path)))
+        && m_query.isEmpty() && m_narrow.isEmpty();
 }
 
 QVector<FolderModel::Entry> FolderModel::flatten(const QVector<Entry> &entries, const QHash<QString, QVector<Entry>> &open, int depth) {
@@ -2406,14 +2542,14 @@ QVector<FolderModel::Entry> FolderModel::flatten(const QVector<Entry> &entries, 
         e.depth = depth;
         rows.push_back(e);
         if (e.isDir)
-            if (const auto inside = open.constFind(e.path); inside != open.constEnd())
+            if (const auto inside = open.constFind(e.key()); inside != open.constEnd())
                 rows += flatten(*inside, open, depth + 1);
     }
     return rows;
 }
 
 bool FolderModel::isExpanded(int row) const {
-    return row >= 0 && row < m_entries.size() && m_expanded.contains(m_entries[row].path);
+    return row >= 0 && row < m_entries.size() && m_expanded.contains(m_entries.at(row).key());
 }
 
 int FolderModel::parentRow(int row) const {
@@ -2426,17 +2562,26 @@ int FolderModel::parentRow(int row) const {
 }
 
 void FolderModel::setExpanded(int row, bool expanded) {
-    if (row < 0 || row >= m_entries.size() || !m_entries[row].isDir || !expandable()
-        || expanded == m_expanded.contains(m_entries[row].path))
+    if (row < 0 || row >= m_entries.size() || !m_entries.at(row).isDir || !expandable()
+        || expanded == m_expanded.contains(m_entries.at(row).key()))
         return;
-    const QString folder = m_entries[row].path;
+    const QString folder = m_entries.at(row).key();
     const QModelIndex at = index(row);
     if (!expanded) {
         // It, and every folder opened inside it, close.
+        int end = row + 1;
+        while (end < m_entries.size() && m_entries.at(end).depth > m_entries.at(row).depth)
+            ++end;
+        QSet<QString> archiveSubtree;
+        if (m_archive)
+            for (int child = row; child < end; ++child)
+                if (m_expanded.contains(m_entries.at(child).key()))
+                    archiveSubtree.insert(m_entries.at(child).key());
         const QString inside = folder + '/';
         for (auto it = m_expanded.begin(); it != m_expanded.end();) {
-            if (*it == folder || it->startsWith(inside)) {
-                m_watcher.removePath(*it);
+            if (m_archive ? archiveSubtree.contains(*it) : (*it == folder || it->startsWith(inside))) {
+                if (!m_archive)
+                    m_watcher.removePath(*it);
                 m_open.remove(*it);
                 m_opening.remove(*it);
                 it = m_expanded.erase(it);
@@ -2444,15 +2589,12 @@ void FolderModel::setExpanded(int row, bool expanded) {
                 ++it;
             }
         }
-        int end = row + 1;
-        while (end < m_entries.size() && m_entries[end].depth > m_entries[row].depth)
-            ++end;
         if (end > row + 1) {
             QStringList removed;
             if (!m_selected.isEmpty()) {
                 for (int r = row + 1; r < end; ++r)
-                    if (m_selected.contains(m_entries[r].path))
-                        removed << m_entries[r].path;
+                    if (m_selected.contains(m_entries.at(r).key()))
+                        removed << m_entries.at(r).key();
             }
             beginRemoveRows({}, row + 1, end - 1);
             m_entries.remove(row + 1, end - row - 1);
@@ -2470,6 +2612,16 @@ void FolderModel::setExpanded(int row, bool expanded) {
         return;
     }
 
+    if (m_archive) {
+        if (!m_archive->matchesCurrentFile()) {
+            emit expandFailed(tr("The ZIP archive has changed."));
+            return;
+        }
+        m_expanded.insert(folder);
+        emit dataChanged(at, at, {ExpandedRole});
+        showExpanded(folder, archiveEntries(archiveIndex(*m_archive, folder)));
+        return;
+    }
     m_expanded.insert(folder);
     m_watcher.addPath(folder);
     emit dataChanged(at, at, {ExpandedRole});
@@ -2495,34 +2647,7 @@ void FolderModel::setExpanded(int row, bool expanded) {
             failExpanded(folder, error);
             return;
         }
-        const int row = indexOfPath(folder);
-        if (row < 0)
-            return;
-        m_open.insert(folder, items);
-        // A re-read that finished first may have listed it already: its rows
-        // are replaced, never listed twice.
-        int end = row + 1;
-        while (end < m_entries.size() && m_entries[end].depth > m_entries[row].depth)
-            ++end;
-        if (end > row + 1) {
-            beginRemoveRows({}, row + 1, end - 1);
-            m_entries.remove(row + 1, end - row - 1);
-            m_pathIndexDirty = true;
-            endRemoveRows();
-        }
-        const QVector<Entry> rows = flatten(items, m_open, m_entries[row].depth + 1);
-        if (rows.isEmpty())
-            return;
-        beginInsertRows({}, row + 1, row + int(rows.size()));
-        const qsizetype oldSize = m_entries.size();
-        const qsizetype insertAt = row + 1;
-        const qsizetype add = rows.size();
-        m_entries.resize(oldSize + add);
-        std::move_backward(m_entries.begin() + insertAt, m_entries.begin() + oldSize, m_entries.end());
-        std::copy(rows.cbegin(), rows.cend(), m_entries.begin() + insertAt);
-        m_pathIndexDirty = true;
-        endInsertRows();
-        emit countChanged();
+        showExpanded(folder, items);
         if (!m_loading)
             countFolders(generation);
     });
@@ -2534,6 +2659,37 @@ void FolderModel::setExpanded(int row, bool expanded) {
             items.removeIf([&](const Entry &entry) { return !compiledFilter.matches(entry); });
         return std::make_pair(items, error);
     }));
+}
+
+void FolderModel::showExpanded(const QString &folder, const QVector<Entry> &items) {
+    const int row = indexOfPath(folder);
+    if (row < 0)
+        return;
+    m_open.insert(folder, items);
+    // A re-read that finished first may have listed it already: its rows
+    // are replaced, never listed twice.
+    int end = row + 1;
+    while (end < m_entries.size() && m_entries.at(end).depth > m_entries.at(row).depth)
+        ++end;
+    if (end > row + 1) {
+        beginRemoveRows({}, row + 1, end - 1);
+        m_entries.remove(row + 1, end - row - 1);
+        m_pathIndexDirty = true;
+        endRemoveRows();
+    }
+    const QVector<Entry> rows = flatten(items, m_open, m_entries.at(row).depth + 1);
+    if (rows.isEmpty())
+        return;
+    beginInsertRows({}, row + 1, row + int(rows.size()));
+    const qsizetype oldSize = m_entries.size();
+    const qsizetype insertAt = row + 1;
+    const qsizetype add = rows.size();
+    m_entries.resize(oldSize + add);
+    std::move_backward(m_entries.begin() + insertAt, m_entries.begin() + oldSize, m_entries.end());
+    std::copy(rows.cbegin(), rows.cend(), m_entries.begin() + insertAt);
+    m_pathIndexDirty = true;
+    endInsertRows();
+    emit countChanged();
 }
 
 void FolderModel::failExpanded(const QString &folder, const QString &error) {
@@ -2553,7 +2709,7 @@ void FolderModel::failExpanded(const QString &folder, const QString &error) {
 
 void FolderModel::forgetExpanded() {
     for (const QString &folder : std::as_const(m_expanded))
-        if (folder != m_path)
+        if (!m_archive && folder != m_path)
             m_watcher.removePath(folder);
     m_expanded.clear();
     m_open.clear();

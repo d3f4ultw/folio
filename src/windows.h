@@ -4,6 +4,7 @@
 #include <QObject>
 #include <QPointer>
 #include <QQmlComponent>
+#include <QVariantMap>
 
 class Backend;
 class FileOps;
@@ -44,6 +45,11 @@ public:
     // put on the right.
     Q_INVOKABLE QObject *openSplit(QObject *window, const QString &folder);
     Q_INVOKABLE void closeSplit(QObject *window);
+    Q_INVOKABLE bool openTab(QObject *window, QObject *origin, const QString &folder);
+    Q_INVOKABLE bool selectTab(QObject *window, QObject *primary);
+    Q_INVOKABLE bool closeTab(QObject *window, QObject *primary);
+    Q_INVOKABLE bool moveTab(QObject *window, QObject *primary, int index);
+    Q_INVOKABLE void focusPane(QObject *window, QObject *pane);
 
 private:
     struct Pane {
@@ -52,14 +58,25 @@ private:
         FileOps *fileOps = nullptr;
         QQmlContext *context = nullptr;
     };
-    // The window's own pane is the window itself (its item is the
-    // QQuickWindow); the split is empty until Ctrl+Alt+N.
-    struct Window {
+    struct Tab {
         Pane main;
         Pane split;
+        bool splitActive = false;
     };
-    Pane makePane(QQmlComponent &component, QQmlContext *parent, QObject *chooser = nullptr);
+    struct Window {
+        QPointer<QObject> item;
+        QQmlContext *context = nullptr;
+        QList<Tab> tabs;
+        int current = 0;
+        bool choosing = false;
+    };
+    Pane makePane(QQmlContext *parent, bool choosing, const QVariantMap &initial = {});
     Window *find(QObject *window);
+    static int indexOf(const Window &window, const QObject *primary);
+    static QVariantMap navigation(const Window &window);
+    static void publish(const Window &window);
+    static bool needsPane(const Pane &pane);
+    void releaseItem(QObject *item);
     void release(Pane &pane);
     void close(QObject *window);
 

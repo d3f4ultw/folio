@@ -480,14 +480,14 @@ Rectangle {
             focusPolicy: Qt.NoFocus
             hoverEnabled: true
             enabled: !pane.noting
-            // Opening an archive extracts it (as Backend::open does), so the
-            // button says Extract rather than naming an archive app. Decided off
+            // Offer explicit extraction rather than naming an archive app. Decided off
             // the UI thread by Backend::describe() so selection changes never
             // stat the filesystem or probe mounts on the UI thread.
             readonly property bool archiveCandidate: pane.hasItem && !pane.isDir && !pane.pluginItem && !pane.invalidLink
                 && !pane.trashed && !pane.noting && !pane.inChooser
             readonly property bool describedCurrent: pane.hasItem && pane.info.path === pane.item.path
-            readonly property bool extractsOnOpen: archiveCandidate && describedCurrent && pane.info.extractable === true
+            readonly property bool canExtractCurrent: archiveCandidate && describedCurrent && pane.info.extractable === true
+            readonly property bool extractsZip: canExtractCurrent && pane.item.path.toLowerCase().endsWith(".zip")
             // While an uncached archive is still being described off-thread,
             // fall back to neutral "Open" instead of briefly advertising "Open with <app>".
             readonly property bool archivePending: archiveCandidate && !describedCurrent
@@ -496,16 +496,23 @@ Rectangle {
             // when Opens with picks another.
             readonly property string app: {
                 opensWith.picked
-                return pane.hasItem && !pane.isDir && !pane.invalidLink && !extractsOnOpen && !archivePending && pane.folderPane
+                return pane.hasItem && !pane.isDir && !pane.invalidLink && !canExtractCurrent && !archivePending && pane.folderPane
                     ? pane.folderPane.paneFileOps.defaultAppName(pane.type) : ""
             }
             text: pane.trashed || pane.noting ? qsTr("Restore")
                 : pane.isDir ? qsTr("Open folder")
-                : extractsOnOpen ? qsTr("Extract")
+                : canExtractCurrent ? qsTr("Extract")
                 //: %1 is the name of the app the file opens in, like "Plain".
                 : app ? qsTr("Open with %1").arg(app) : qsTr("Open")
             Accessible.name: text
-            onClicked: pane.trashed ? pane.folderPane.paneFileOps.restore([pane.item.path]) : pane.folderPane.paneBackend.open(pane.item.path)
+            onClicked: {
+                if (pane.trashed)
+                    pane.folderPane.paneFileOps.restore([pane.item.path])
+                else if (extractsZip)
+                    pane.folderPane.paneFileOps.extract([pane.item.path])
+                else
+                    pane.folderPane.paneBackend.open(pane.item.path)
+            }
             background: Rectangle {
                 radius: Math.min(4, theme.radius)
                 color: openButton.hovered ? Qt.lighter(theme.accent, 1.08) : theme.accent
@@ -513,7 +520,12 @@ Rectangle {
             contentItem: RowLayout {
                 // A long app name ends in … rather than running past the button.
                 FolioText { Layout.leftMargin: 14; Layout.fillWidth: true; text: openButton.text; elide: Text.ElideRight; color: theme.accentForeground; font.weight: Font.DemiBold }
-                FolioText { Layout.rightMargin: 14; text: "⏎"; color: theme.accentForeground }
+                FolioText {
+                    Layout.rightMargin: 14
+                    visible: !openButton.extractsZip
+                    text: "⏎"
+                    color: theme.accentForeground
+                }
             }
         }
     }

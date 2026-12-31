@@ -1,4 +1,20 @@
 {
+  "Maximize": "Maximizar",
+  "Minimize": "Minimizar",
+  "Restore window": "Restaurar ventana",
+  "Couldn't read this ZIP entry.": "No se pudo leer esta entrada del ZIP.",
+  "Couldn't start the ZIP preview.": "No se pudo iniciar la vista previa del ZIP.",
+  "No preview is available for this type inside a ZIP.": "No hay vista previa para este tipo de archivo dentro de un ZIP.",
+  "Reading ZIP preview…": "Cargando la vista previa del ZIP…",
+  "This ZIP entry can't be previewed.": "No se puede previsualizar esta entrada del ZIP.",
+  "This ZIP entry exceeds the %1 MiB preview limit.": "Esta entrada del ZIP supera el límite de %1 MiB para la vista previa.",
+  "This ZIP entry isn't an MP4 video.": "Esta entrada del ZIP no es un video MP4.",
+  "This ZIP image format can't be previewed.": "No se puede previsualizar este formato de imagen dentro del ZIP.",
+  "This ZIP image is too large or unreadable.": "Esta imagen del ZIP es demasiado grande o no se pudo leer.",
+  "Explore contents": "Explorar contenido",
+  "The ZIP archive has changed.": "El archivo ZIP ha cambiado.",
+  "The ZIP archive has changed or is no longer available.": "El archivo ZIP ha cambiado o ya no está disponible.",
+  "Too many ZIP archives are open or loading.": "Hay demasiados archivos ZIP abiertos o en proceso de carga.",
   "%1 (%2)": "%1 (%2)",
   "%1 (copy %2)%3": "%1 (copia %2)%3",
   "%1 (copy)%2": "%1 (copia)%2",
@@ -35,6 +51,11 @@
     "one": "%Ln elemento",
     "many": "%Ln elementos",
     "other": "%Ln elementos"
+  },
+  "%Ln items selected": {
+    "one": "%Ln elemento seleccionado",
+    "many": "%Ln elementos seleccionados",
+    "other": "%Ln elementos seleccionados"
   },
   "%Ln items will be deleted permanently. This can't be undone.": {
     "one": "%Ln elemento se eliminará permanentemente. Esto no se puede deshacer.",
@@ -269,6 +290,7 @@
   "Keep Both": "Conservar ambos",
   "Keyboard shortcuts": "Atajos de teclado",
   "Kind": "Tipo",
+  "Known file sizes: %1": "Tamaño conocido de los archivos: %1",
   "Leave the password out of the address; enter it when asked to sign in.": "No incluyas la contraseña en la dirección; ingrésala cuando se te pida iniciar sesión.",
   "Link loop": "Bucle de enlace",
   "Make Executable": "Hacer ejecutable",
@@ -487,6 +509,7 @@
   "Stopped extracting; nothing was extracted.": "Se detuvo la extracción; no se extrajo nada.",
   "Stopped extracting; only part was extracted.": "Se detuvo la extracción; solo se extrajo una parte.",
   "Stopped partway: part of %1 is restored, to %2.": "Se detuvo a mitad: se restauró una parte de %1 a %2.",
+  "System": "Sistema",
   "Take out of the queue": "Quitar de la cola",
   "Target": "Destino",
   "That drive is gone.": "Esa unidad ya no está.",

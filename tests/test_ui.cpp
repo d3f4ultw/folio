@@ -10,11 +10,1112 @@
 #include <algorithm>
 #include <cmath>
 #include <sys/stat.h>
+#include <zip.h>
 
 class UiTests : public FolioTestBase {
     Q_OBJECT
 
 private slots:
+    void selectionStatusFollowsEachPaneAndTab()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString first = home.filePath("first.txt");
+        const QString second = home.filePath("second.txt");
+        const QString folder = home.filePath("folder");
+        write(first, "abc");
+        write(second, "12345");
+        QVERIFY(QDir().mkdir(folder));
+        write(QDir(folder).filePath("contents.txt"), "do not count recursively");
+
+        FolioWindowFixture f(home.path(), home.path(), "list", QSize(1200, 680), 3, 260);
+        QVERIFY(f.ready);
+        QVERIFY(QCoreApplication::installTranslator(&f.translator));
+        const auto restoreTranslations = qScopeGuard([&] { QCoreApplication::removeTranslator(&f.translator); });
+        auto *leftStatus = f.leftPane->findChild<QQuickItem *>("selectionStatus");
+        auto *rightStatus = f.rightPane->findChild<QQuickItem *>("selectionStatus");
+        QVERIFY(leftStatus && rightStatus);
+        auto *left = f.leftBackend->folder();
+        auto *right = f.rightBackend->folder();
+        right->clearSelection();
+        left->selectOnly(left->indexOfPath(first));
+        QTRY_COMPARE(leftStatus->property("text").toString(), QStringLiteral("1 item selected · 3 B"));
+        QTRY_COMPARE(rightStatus->property("text").toString(), QString());
+        left->toggleSelected(left->indexOfPath(second));
+        QTRY_COMPARE(leftStatus->property("text").toString(), QStringLiteral("2 items selected · 8 B"));
+
+        right->selectOnly(right->indexOfPath(second));
+        QTRY_COMPARE(rightStatus->property("text").toString(), QStringLiteral("1 item selected · 5 B"));
+        left->toggleSelected(left->indexOfPath(folder));
+        QTRY_COMPARE(leftStatus->property("text").toString(), QStringLiteral("3 items selected · Known file sizes: 8 B"));
+        write(first, "updated");
+        left->reload();
+        QTRY_COMPARE(leftStatus->property("text").toString(), QStringLiteral("3 items selected · Known file sizes: 12 B"));
+        QTRY_COMPARE(rightStatus->property("text").toString(), QStringLiteral("1 item selected · 5 B"));
+
+        auto *activePane = f.window->property("activePane").value<QObject *>();
+        QVERIFY(activePane == f.leftPane || activePane == f.rightPane);
+        QVERIFY(f.windows->openTab(f.window, activePane, folder));
+        auto *other = f.window->property("activePane").value<QQuickItem *>();
+        QVERIFY(other && other != f.leftPane && other != f.rightPane);
+        auto *otherBackend = other->property("paneBackend").value<Backend *>();
+        QVERIFY(otherBackend);
+        auto *otherStatus = other->findChild<QQuickItem *>("selectionStatus");
+        QVERIFY(otherStatus);
+        otherBackend->folder()->clearSelection();
+        QTRY_COMPARE(otherStatus->property("text").toString(), QString());
+        QVERIFY(!leftStatus->isVisible() && !rightStatus->isVisible());
+        QVERIFY(f.windows->selectTab(f.window, f.leftPane));
+        QTRY_VERIFY(leftStatus->isVisible() && rightStatus->isVisible());
+        QCOMPARE(leftStatus->property("text").toString(), QStringLiteral("3 items selected · Known file sizes: 12 B"));
+        QCOMPARE(rightStatus->property("text").toString(), QStringLiteral("1 item selected · 5 B"));
+    }
+
+    void zipActivationBrowsesAndContextMenuExtracts_data()
+    {
+        QTest::addColumn<QString>("view");
+        for (const char *mode : {"list", "grid", "columns"})
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+    }
+
+    void zipActivationBrowsesAndContextMenuExtracts()
+    {
+        QFETCH(QString, view);
+        if (QStandardPaths::findExecutable("bsdtar").isEmpty())
+            QSKIP("Extracting needs bsdtar.");
+        QTemporaryDir home, source;
+        QVERIFY(home.isValid() && source.isValid());
+        write(source.filePath("inside.txt"), "payload");
+        const QString archivePath = home.filePath("sample.ZIP");
+        const QString stagedArchive = source.filePath("sample.zip");
+        pack(stagedArchive, source.path(), {"inside.txt"});
+        QVERIFY(QFile::rename(stagedArchive, archivePath));
+        const auto original = contents(archivePath);
+
+        FolioWindowFixture f(home.path(), home.path(), view, QSize(1200, 680), 1);
+        QVERIFY(f.ready);
+        QVERIFY(QCoreApplication::installTranslator(&f.translator));
+        const auto restoreTranslations = qScopeGuard([&] { QCoreApplication::removeTranslator(&f.translator); });
+        auto *fileOps = f.leftPane->property("paneFileOps").value<FileOps *>();
+        QVERIFY(fileOps);
+        QSignalSpy busy(fileOps, &FileOps::busyChanged);
+        QVERIFY(f.leftBackend->canExploreZip(archivePath));
+        const auto archiveItem = [&] {
+            const QRectF paneBounds(f.leftPane->mapToScene(QPointF()), QSizeF(f.leftPane->width(), f.leftPane->height()));
+            return findVisibleItem(f.leftPane, [&](QQuickItem *item) {
+                return item->property("path").toString() == archivePath
+                       && item->metaObject()->indexOfSignal("activated()") >= 0
+                       && paneBounds.contains(item->mapToScene(QPointF(item->width() / 2, item->height() / 2)));
+            });
+        };
+        QQuickItem *item = nullptr;
+        QTRY_VERIFY((item = archiveItem()));
+        QTest::mouseDClick(f.window, Qt::LeftButton, Qt::NoModifier,
+                          item->mapToScene(QPointF(item->width() / 2, item->height() / 2)).toPoint());
+        QTRY_VERIFY(f.leftBackend->archiveLocation());
+        QCOMPARE(f.leftBackend->folder()->get(0).value("name").toString(), QStringLiteral("inside.txt"));
+        QCOMPARE(busy.size(), 0);
+        QCOMPARE(everything(home.path()), QStringList({"sample.ZIP"}));
+        auto *status = f.leftPane->findChild<QQuickItem *>("selectionStatus");
+        QVERIFY(status);
+        f.leftBackend->folder()->selectOnly(0);
+        QTRY_COMPARE(status->property("text").toString(), QStringLiteral("1 item selected · 7 B"));
+
+        f.leftBackend->goUp();
+        QTRY_VERIFY(!f.leftBackend->archiveLocation());
+        QTRY_VERIFY((item = archiveItem()));
+        f.clickInPane(f.leftPane, item);
+        QTest::keyClick(f.window, Qt::Key_Return);
+        QTRY_VERIFY(f.leftBackend->archiveLocation());
+        QCOMPARE(busy.size(), 0);
+        QCOMPARE(everything(home.path()), QStringList({"sample.ZIP"}));
+
+        f.leftBackend->goUp();
+        QTRY_VERIFY((item = archiveItem()));
+        f.clickInPane(f.leftPane, item, Qt::RightButton);
+        QObject *menu = nullptr;
+        QTRY_VERIFY(([&] {
+            for (QObject *child : f.leftPane->findChildren<QObject *>())
+                if (child->metaObject()->indexOfProperty("forSelection") >= 0 && child->property("opened").toBool()) {
+                    menu = child;
+                    return true;
+                }
+            return false;
+        })());
+        QVERIFY(menu);
+        const int count = menu->property("count").toInt();
+        int extractIndex = -1;
+        for (int index = 0; index < count; ++index)
+            if (auto *entry = menuItemAt(menu, index); entry && entry->property("shown").toBool()
+                && entry->property("text").toString() == QStringLiteral("Extract"))
+                extractIndex = index;
+        QVERIFY(extractIndex >= 0);
+        clickMenuItem(f.window, menu, extractIndex);
+        QTRY_COMPARE(contents(home.filePath("inside.txt")), QByteArray("payload"));
+        QVERIFY(!busy.isEmpty());
+        QVERIFY(!f.leftBackend->archiveLocation());
+        QCOMPARE(contents(archivePath), original);
+    }
+
+    void zipSelectionCopiesIntoRealPane()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString archivePath = home.filePath("sample.zip");
+        const QString output = home.filePath("output");
+        QVERIFY(QDir().mkdir(output));
+        int error = 0;
+        zip_t *archive = zip_open(QFile::encodeName(archivePath).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+        QVERIFY(archive);
+        const QString special = QStringLiteral("sesión #1 %.txt");
+        const char *empty = "";
+        const QByteArray payload(256 * 1024, 'a');
+        zip_source_t *stored = zip_source_buffer(archive, empty, 0, 0);
+        QVERIFY(stored);
+        const auto emptyIndex = zip_file_add(archive, "empty.txt", stored, ZIP_FL_ENC_UTF_8);
+        QVERIFY(emptyIndex >= 0);
+        QCOMPARE(zip_set_file_compression(archive, emptyIndex, ZIP_CM_STORE, 0), 0);
+        zip_source_t *compressed = zip_source_buffer(archive, payload.constData(), payload.size(), 0);
+        QVERIFY(compressed);
+        const auto specialIndex = zip_file_add(archive, special.toUtf8().constData(), compressed, ZIP_FL_ENC_UTF_8);
+        QVERIFY(specialIndex >= 0);
+        QCOMPARE(zip_set_file_compression(archive, specialIndex, ZIP_CM_DEFLATE, 6), 0);
+        zip_source_t *ignored = zip_source_buffer(archive, "skip", 4, 0);
+        QVERIFY(ignored);
+        QVERIFY(zip_file_add(archive, "unselected.txt", ignored, ZIP_FL_ENC_UTF_8) >= 0);
+        QCOMPARE(zip_close(archive), 0);
+        const QByteArray original = contents(archivePath);
+        write(QDir(output).filePath(special), "keep");
+
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 640), 2, 300);
+        QVERIFY(f.ready);
+        f.rightBackend->open(output);
+        QTRY_COMPARE(f.rightBackend->path(), output);
+        f.leftBackend->exploreZip(archivePath);
+        QTRY_VERIFY(f.leftBackend->archiveLocation());
+        FolderModel *model = f.leftBackend->folder();
+        QTRY_COMPARE(model->count(), 3);
+        const int specialRow = model->indexOf(special);
+        const int emptyRow = model->indexOf("empty.txt");
+        QVERIFY(specialRow >= 0 && emptyRow >= 0);
+        auto *target = f.rightPane->property("paneFileOps").value<FileOps *>();
+        QVERIFY(target);
+        QSignalSpy failed(target, &FileOps::failed);
+        QSignalSpy done(target, &FileOps::done);
+        QGuiApplication::clipboard()->setText(QStringLiteral("clipboard sentinel"));
+
+        QVERIFY(QMetaObject::invokeMethod(f.leftPane, "focusView"));
+        model->selectRows({specialRow, emptyRow});
+        QTest::keyClick(f.window, Qt::Key_C, Qt::ControlModifier);
+        QVERIFY(target->canPaste());
+        const QMimeData *clipboard = QGuiApplication::clipboard()->mimeData();
+        QVERIFY(clipboard->hasFormat("application/x-folio-zip-copy"));
+        QVERIFY(!clipboard->hasUrls());
+        QCOMPARE(QDir(output).entryList(QDir::Files), QStringList{special});
+
+        QVERIFY(QMetaObject::invokeMethod(f.rightPane, "focusView"));
+        QTest::keyClick(f.window, Qt::Key_V, Qt::ControlModifier);
+        QTRY_COMPARE(done.size(), 1);
+        QVERIFY(failed.isEmpty());
+        QCOMPARE(contents(QDir(output).filePath(special)), QByteArray("keep"));
+        QCOMPARE(contents(QDir(output).filePath("sesión #1 % (copy).txt")), payload);
+        QVERIFY(QFileInfo::exists(QDir(output).filePath("empty.txt")));
+        QCOMPARE(QFileInfo(QDir(output).filePath("empty.txt")).size(), 0);
+        QVERIFY(!QFileInfo::exists(QDir(output).filePath("unselected.txt")));
+        QCOMPARE(contents(archivePath), original);
+
+        const QString id = model->get(specialRow).value("archiveId").toString();
+        const QString token = f.leftBackend->zipDragToken(id, false);
+        QVERIFY(!token.isEmpty());
+        QVERIFY(!target->canDropZip(QStringLiteral("forged"), output));
+        QVERIFY(!target->canDropZip(token, QString()));
+        QVERIFY(!target->canDropZip(token, archivePath));
+        QVERIFY(target->dropZip(token, output));
+        QVERIFY(!target->dropZip(token, output));
+        QTRY_COMPARE(done.size(), 2);
+        QCOMPARE(contents(QDir(output).filePath("sesión #1 % (copy 2).txt")), payload);
+
+        QFile changed(archivePath);
+        QVERIFY(changed.open(QIODevice::Append));
+        QCOMPARE(changed.write("changed"), 7);
+        changed.close();
+        QTest::keyClick(f.window, Qt::Key_V, Qt::ControlModifier);
+        QTRY_COMPARE(failed.size(), 1);
+        QCOMPARE(done.size(), 2);
+        QCOMPARE(QDir(output).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot).size(), 4);
+        QGuiApplication::clipboard()->clear();
+    }
+
+    void zipCopyDoesNotPublishCorruptPayload()
+    {
+        QTemporaryDir temp;
+        QVERIFY(temp.isValid());
+        const QString archivePath = temp.filePath("bad-crc.zip");
+        const QString output = temp.filePath("output");
+        QVERIFY(QDir().mkdir(output));
+        int error = 0;
+        zip_t *archive = zip_open(QFile::encodeName(archivePath).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+        QVERIFY(archive);
+        const QByteArray payload("unique-stored-payload");
+        zip_source_t *source = zip_source_buffer(archive, payload.constData(), payload.size(), 0);
+        QVERIFY(source);
+        const auto index = zip_file_add(archive, "file.txt", source, ZIP_FL_ENC_UTF_8);
+        QVERIFY(index >= 0);
+        QCOMPARE(zip_set_file_compression(archive, index, ZIP_CM_STORE, 0), 0);
+        QCOMPARE(zip_close(archive), 0);
+
+        QByteArray corrupt = contents(archivePath);
+        const qsizetype payloadOffset = corrupt.indexOf(payload);
+        QVERIFY(payloadOffset >= 0);
+        corrupt[payloadOffset] = '*';
+        write(archivePath, corrupt);
+
+        auto loaded = ZipCatalog::load(archivePath, {});
+        QVERIFY(loaded.catalog);
+        const auto &entry = loaded.catalog->nodes().at(1);
+        QVERIFY(entry.ordinal && entry.size);
+        FileOps ops;
+        QSignalSpy failed(&ops, &FileOps::failed);
+        QSignalSpy done(&ops, &FileOps::done);
+        ops.copyZip({archivePath, loaded.catalog->fingerprint(), {{entry.path, *entry.ordinal, *entry.size}}, qint64(*entry.size)});
+        ops.paste(output);
+        QTRY_COMPARE(failed.size(), 1);
+        QVERIFY(done.isEmpty());
+        QVERIFY(QDir(output).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+        QCOMPARE(contents(archivePath), corrupt);
+        QGuiApplication::clipboard()->clear();
+    }
+
+    void zipAcceptsLocalFilesAndRejectsCollisions()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString archivePath = home.filePath("sample.zip");
+        const QString incomingPath = home.filePath("incoming.txt");
+        const QString secondPath = home.filePath("second #é.txt");
+        const QString draggedPath = home.filePath("dragged.txt");
+        write(incomingPath, "incoming payload");
+        write(secondPath, "second payload");
+        write(draggedPath, "dragged payload");
+
+        int error = 0;
+        zip_t *archive = zip_open(QFile::encodeName(archivePath).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+        QVERIFY(archive);
+        zip_source_t *keep = zip_source_buffer(archive, "keep", 4, 0);
+        QVERIFY(keep);
+        QVERIFY(zip_file_add(archive, "keep.txt", keep, ZIP_FL_ENC_UTF_8) >= 0);
+        zip_source_t *nested = zip_source_buffer(archive, "nested", 6, 0);
+        QVERIFY(nested);
+        QVERIFY(zip_file_add(archive, "folder/inside.txt", nested, ZIP_FL_ENC_UTF_8) >= 0);
+        QCOMPARE(zip_close(archive), 0);
+
+        const auto member = [&](const QByteArray &name) {
+            QByteArray output;
+            int openError = 0;
+            zip_t *zip = zip_open(QFile::encodeName(archivePath).constData(), ZIP_RDONLY, &openError);
+            if (!zip)
+                return output;
+            zip_file_t *file = zip_fopen(zip, name.constData(), ZIP_FL_ENC_UTF_8);
+            if (file) {
+                char data[1024];
+                zip_int64_t count = 0;
+                while ((count = zip_fread(file, data, sizeof(data))) > 0)
+                    output.append(data, count);
+                const int closed = zip_fclose(file);
+                if (count < 0 || closed != 0)
+                    output.clear();
+            }
+            zip_discard(zip);
+            return output;
+        };
+
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 640), 4, 300);
+        QVERIFY(f.ready);
+        auto *zipOps = f.leftPane->property("paneFileOps").value<FileOps *>();
+        QVERIFY(zipOps);
+        QSignalSpy done(zipOps, &FileOps::done);
+        QSignalSpy failed(zipOps, &FileOps::failed);
+        f.leftBackend->exploreZip(archivePath);
+        QTRY_VERIFY(f.leftBackend->archiveLocation());
+        FolderModel *model = f.leftBackend->folder();
+        QTRY_COMPARE(model->count(), 2);
+
+        const int sourceRow = f.rightBackend->folder()->indexOfPath(incomingPath);
+        QVERIFY(sourceRow >= 0);
+        QVERIFY(QMetaObject::invokeMethod(f.rightPane, "focusView"));
+        f.rightBackend->folder()->selectOnly(sourceRow);
+        QTest::keyClick(f.window, Qt::Key_C, Qt::ControlModifier);
+        QVERIFY(QMetaObject::invokeMethod(f.leftPane, "focusView"));
+        QTest::keyClick(f.window, Qt::Key_V, Qt::ControlModifier);
+        QTRY_COMPARE(done.size(), 1);
+        QTRY_VERIFY(model->indexOf("incoming.txt") >= 0);
+        QVERIFY(failed.isEmpty());
+        QCOMPARE(member("incoming.txt"), QByteArray("incoming payload"));
+        QCOMPARE(member("keep.txt"), QByteArray("keep"));
+        QCOMPARE(member("folder/inside.txt"), QByteArray("nested"));
+        QCOMPARE(contents(incomingPath), QByteArray("incoming payload"));
+
+        const int folderRow = model->indexOf("folder");
+        QVERIFY(folderRow >= 0);
+        const QString folderId = model->get(folderRow).value("archiveId").toString();
+        const QString staleId = model->get(model->indexOf("keep.txt")).value("archiveId").toString();
+        const QList<QUrl> urls{QUrl::fromLocalFile(secondPath)};
+        QVERIFY(f.leftBackend->canDropIntoZip(urls, folderId));
+        QVERIFY(f.leftBackend->dropIntoZip(urls, folderId));
+        QTRY_COMPARE(done.size(), 2);
+        QCOMPARE(member(QStringLiteral("folder/second #é.txt").toUtf8()), QByteArray("second payload"));
+        QCOMPARE(contents(secondPath), QByteArray("second payload"));
+
+        auto *dropArea = f.leftPane->findChild<QQuickItem *>("zipDrop");
+        QVERIFY(dropArea);
+        const QPointF at = dropArea->mapToScene(QPointF(dropArea->width() / 2, dropArea->height() - 40));
+        QMimeData drag;
+        drag.setUrls({QUrl::fromLocalFile(draggedPath)});
+        QDragEnterEvent enter(at, Qt::CopyAction | Qt::LinkAction, &drag, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(f.window, &enter);
+        QVERIFY(enter.isAccepted());
+        QDropEvent drop(at, Qt::CopyAction | Qt::LinkAction, &drag, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(f.window, &drop);
+        QVERIFY(drop.isAccepted());
+        QCOMPARE(drop.dropAction(), Qt::CopyAction);
+        QTRY_COMPARE(done.size(), 3);
+        QTRY_VERIFY(model->indexOf("dragged.txt") >= 0);
+        QCOMPARE(member("dragged.txt"), QByteArray("dragged payload"));
+        QCOMPARE(contents(draggedPath), QByteArray("dragged payload"));
+
+        const QByteArray beforeCollision = contents(archivePath);
+        f.leftBackend->pasteIntoZip();
+        QTRY_COMPARE(failed.size(), 1);
+        QCOMPARE(contents(archivePath), beforeCollision);
+        QCOMPARE(contents(incomingPath), QByteArray("incoming payload"));
+        f.leftBackend->dismissMessage();
+        f.leftBackend->deleteZipEntries({staleId});
+        QTRY_VERIFY(!f.leftBackend->message().isEmpty());
+        QCOMPARE(contents(archivePath), beforeCollision);
+        QVERIFY(!f.leftBackend->canDropIntoZip({QUrl::fromLocalFile(home.path())}, QString()));
+        QVERIFY(!f.leftBackend->canDropIntoZip({QUrl(QStringLiteral("https://example.invalid/file"))}, QString()));
+        QGuiApplication::clipboard()->clear();
+    }
+
+    void zipMutationRefreshesBothOpenPanes()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString archivePath = home.filePath("sample.zip");
+        const QString sourcePath = home.filePath("new.txt");
+        write(sourcePath, "new payload");
+        int error = 0;
+        zip_t *archive = zip_open(QFile::encodeName(archivePath).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+        QVERIFY(archive);
+        zip_source_t *source = zip_source_buffer(archive, "keep", 4, 0);
+        QVERIFY(source);
+        QVERIFY(zip_file_add(archive, "keep.txt", source, ZIP_FL_ENC_UTF_8) >= 0);
+        QCOMPARE(zip_close(archive), 0);
+
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 640), 2, 300);
+        QVERIFY(f.ready);
+        auto *leftOps = f.leftPane->property("paneFileOps").value<FileOps *>();
+        auto *rightOps = f.rightPane->property("paneFileOps").value<FileOps *>();
+        QVERIFY(leftOps && rightOps);
+        QSignalSpy leftDone(leftOps, &FileOps::done);
+        QSignalSpy rightDone(rightOps, &FileOps::done);
+        f.leftBackend->exploreZip(archivePath);
+        f.rightBackend->exploreZip(archivePath);
+        QTRY_VERIFY(f.leftBackend->archiveLocation() && f.rightBackend->archiveLocation());
+        QTRY_COMPARE(f.leftBackend->folder()->count(), 1);
+        QTRY_COMPARE(f.rightBackend->folder()->count(), 1);
+
+        leftOps->copy({sourcePath});
+        f.leftBackend->pasteIntoZip();
+        QTRY_COMPARE(leftDone.size(), 1);
+        QTRY_COMPARE(f.leftBackend->folder()->count(), 2);
+        QTRY_COMPARE(f.rightBackend->folder()->count(), 2);
+        const int row = f.rightBackend->folder()->indexOf("new.txt");
+        QVERIFY(row >= 0);
+        f.rightBackend->folder()->selectOnly(row);
+        const QString id = f.rightBackend->folder()->get(row).value("archiveId").toString();
+        const QStringList ids = f.rightBackend->zipDeleteIds(id);
+        QCOMPARE(ids.size(), 1);
+        f.rightBackend->deleteZipEntries(ids);
+        QTRY_COMPARE(rightDone.size(), 1);
+        QTRY_COMPARE(f.leftBackend->folder()->count(), 1);
+        QTRY_COMPARE(f.rightBackend->folder()->count(), 1);
+        QCOMPARE(f.leftBackend->folder()->get(0).value("name").toString(), QStringLiteral("keep.txt"));
+        QCOMPARE(f.rightBackend->folder()->get(0).value("name").toString(), QStringLiteral("keep.txt"));
+        QCOMPARE(contents(sourcePath), QByteArray("new payload"));
+        QGuiApplication::clipboard()->clear();
+    }
+
+    void zipDeletionRequiresConfirmationAndKeepsEmptyArchive()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString archivePath = home.filePath("sample.zip");
+        int error = 0;
+        zip_t *archive = zip_open(QFile::encodeName(archivePath).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+        QVERIFY(archive);
+        zip_source_t *keep = zip_source_buffer(archive, "keep", 4, 0);
+        QVERIFY(keep);
+        QVERIFY(zip_file_add(archive, "keep.txt", keep, ZIP_FL_ENC_UTF_8) >= 0);
+        zip_source_t *nested = zip_source_buffer(archive, "nested", 6, 0);
+        QVERIFY(nested);
+        QVERIFY(zip_file_add(archive, "folder/inside.txt", nested, ZIP_FL_ENC_UTF_8) >= 0);
+        QCOMPARE(zip_close(archive), 0);
+
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 640), 1);
+        QVERIFY(f.ready);
+        auto *ops = f.leftPane->property("paneFileOps").value<FileOps *>();
+        QVERIFY(ops);
+        QSignalSpy done(ops, &FileOps::done);
+        QSignalSpy failed(ops, &FileOps::failed);
+        f.leftBackend->exploreZip(archivePath);
+        QTRY_VERIFY(f.leftBackend->archiveLocation());
+        FolderModel *model = f.leftBackend->folder();
+        QTRY_COMPARE(model->count(), 2);
+        const QByteArray original = contents(archivePath);
+
+        auto *list = findVisibleItem(f.leftPane, [&](QQuickItem *item) {
+            return item->inherits("QQuickListView") && item->property("model").value<QObject *>() == model;
+        });
+        QVERIFY(list);
+        const int folderRow = model->indexOf("folder");
+        QVERIFY(folderRow >= 0);
+        QVERIFY(QMetaObject::invokeMethod(f.leftPane, "focusView"));
+        QVERIFY(QMetaObject::invokeMethod(list, "select", Q_ARG(QVariant, folderRow), Q_ARG(QVariant, false)));
+        QTest::keyClick(f.window, Qt::Key_Delete);
+        auto dialog = [&]() -> QObject * {
+            for (QObject *item : f.leftPane->findChildren<QObject *>())
+                if (item->property("visible").toBool() && item->property("action").toString() == QStringLiteral("Delete")
+                    && item->metaObject()->indexOfMethod("accept()") >= 0)
+                    return item;
+            return nullptr;
+        };
+        QObject *confirmation = nullptr;
+        QTRY_VERIFY((confirmation = dialog()));
+        QCOMPARE(contents(archivePath), original);
+        QVERIFY(QMetaObject::invokeMethod(confirmation, "close"));
+        QCOMPARE(contents(archivePath), original);
+        QVERIFY(done.isEmpty());
+
+        QVERIFY(QMetaObject::invokeMethod(f.leftPane, "focusView"));
+        QTest::keyClick(f.window, Qt::Key_Delete);
+        QTRY_VERIFY((confirmation = dialog()));
+        QVERIFY(QMetaObject::invokeMethod(confirmation, "accept"));
+        QTRY_COMPARE(done.size(), 1);
+        QTRY_COMPARE(model->count(), 1);
+        QCOMPARE(model->get(0).value("name").toString(), QStringLiteral("keep.txt"));
+        QVERIFY(failed.isEmpty());
+        zip_t *afterDirectory = zip_open(QFile::encodeName(archivePath).constData(), ZIP_RDONLY | ZIP_CHECKCONS, &error);
+        QVERIFY(afterDirectory);
+        QCOMPARE(zip_get_num_entries(afterDirectory, 0), zip_int64_t(1));
+        QVERIFY(zip_name_locate(afterDirectory, "folder/inside.txt", 0) < 0);
+        QVERIFY(zip_name_locate(afterDirectory, "keep.txt", 0) >= 0);
+        zip_discard(afterDirectory);
+
+        model->selectOnly(0);
+        const auto ids = f.leftBackend->zipDeleteIds(model->get(0).value("archiveId").toString());
+        QCOMPARE(ids.size(), 1);
+        f.leftBackend->deleteZipEntries(ids);
+        QTRY_COMPARE(done.size(), 2);
+        QTRY_COMPARE(model->count(), 0);
+        QVERIFY(QFileInfo::exists(archivePath));
+        zip_t *empty = zip_open(QFile::encodeName(archivePath).constData(), ZIP_RDONLY | ZIP_CHECKCONS, &error);
+        QVERIFY(empty);
+        QCOMPARE(zip_get_num_entries(empty, 0), zip_int64_t(0));
+        zip_discard(empty);
+    }
+
+    void zipNavigationKeepsEffectsAndPanesIsolated()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        const QString archivePath = home.filePath("sample.zip");
+        int error = 0;
+        zip_t *archive = zip_open(QFile::encodeName(archivePath).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+        QVERIFY(archive);
+        zip_source_t *source = zip_source_buffer(archive, "payload", 7, 0);
+        QVERIFY(source);
+        QVERIFY(zip_file_add(archive, "implicit/sub/leaf.txt", source, ZIP_FL_ENC_UTF_8) >= 0);
+        QCOMPARE(zip_close(archive), 0);
+        write(home.filePath("broken.zip"), "not a ZIP");
+        write(home.filePath("ordinary.txt"), "unchanged");
+        QFile bytes(archivePath);
+        QVERIFY(bytes.open(QIODevice::ReadOnly));
+        const QByteArray original = bytes.readAll();
+        bytes.close();
+
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 640), 3, 300);
+        QVERIFY(f.ready);
+        Backend *left = f.leftBackend;
+        Backend *right = f.rightBackend;
+        QVERIFY(left->canExploreZip(archivePath));
+        QVERIFY(!left->canExploreZip(home.filePath("ordinary.txt")));
+        QVERIFY(QMetaObject::invokeMethod(f.leftPane, "focusView"));
+        auto *localList = findVisibleItem(f.leftPane, [&](QQuickItem *item) {
+            return item->inherits("QQuickListView") && item->property("model").value<QObject *>() == left->folder();
+        });
+        QVERIFY(localList);
+        const int zipRow = left->folder()->indexOfPath(archivePath);
+        QVERIFY(zipRow >= 0);
+        QVERIFY(QMetaObject::invokeMethod(localList, "select", Q_ARG(QVariant, zipRow), Q_ARG(QVariant, false)));
+        QTest::keyClick(f.window, Qt::Key_F10, Qt::ShiftModifier);
+        QObject *menu = nullptr;
+        QTRY_VERIFY((menu = [&]() -> QObject * {
+            for (QObject *child : f.leftPane->findChildren<QObject *>())
+                if (child->metaObject()->indexOfProperty("forSelection") >= 0 && child->property("visible").toBool())
+                    return child;
+            return nullptr;
+        }()));
+        auto *explore = menu->findChild<QObject *>("exploreZip");
+        QVERIFY(explore);
+        QVERIFY(explore->property("shown").toBool());
+        QCOMPARE(explore->property("text").toString(), QStringLiteral("Explore contents"));
+        QVERIFY(QMetaObject::invokeMethod(explore, "triggered"));
+        QTRY_VERIFY(left->archiveLocation());
+        QVERIFY(!right->archiveLocation());
+        QCOMPARE(right->path(), home.path());
+        QVERIFY(!f.leftPane->property("localEffects").toBool());
+        const QString working = QDir::currentPath();
+        left->keepWorkingDirectory();
+        QCOMPARE(QDir::currentPath(), working);
+        const QVariant ordinaryView = f.leftPane->property("viewMode");
+        QTest::keyClick(f.window, Qt::Key_3, Qt::ControlModifier);
+        QCOMPARE(f.leftPane->property("viewMode"), ordinaryView);
+        QCOMPARE(f.leftPane->property("displayedViewMode").toString(), QStringLiteral("list"));
+        FolderModel *model = left->folder();
+        QTRY_COMPARE(model->count(), 1);
+        QCOMPARE(model->get(0).value("name").toString(), QStringLiteral("implicit"));
+        QVERIFY(model->get(0).value("path").toString().isEmpty());
+        const QString implicitId = model->get(0).value("archiveId").toString();
+        QVERIFY(!implicitId.isEmpty());
+        QVERIFY(QMetaObject::invokeMethod(f.leftPane, "focusView"));
+        auto *list = findVisibleItem(f.leftPane, [&](QQuickItem *item) {
+            return item->inherits("QQuickListView") && item->property("model").value<QObject *>() == model;
+        });
+        QVERIFY(list);
+        list->setProperty("currentIndex", 0);
+        QTest::keyClick(f.window, Qt::Key_Right);
+        QTRY_COMPARE(model->count(), 2);
+        QCOMPARE(model->get(1).value("name").toString(), QStringLiteral("sub"));
+        QTest::keyClick(f.window, Qt::Key_Left);
+        QTRY_COMPARE(model->count(), 1);
+        QTest::keyClick(f.window, Qt::Key_Return);
+        QTRY_COMPARE(model->get(0).value("name").toString(), QStringLiteral("sub"));
+        QCOMPARE(model->get(0).value("path").toString(), QString());
+        left->back();
+        QTRY_COMPARE(model->get(0).value("name").toString(), QStringLiteral("implicit"));
+        left->forward();
+        QTRY_COMPARE(model->get(0).value("name").toString(), QStringLiteral("sub"));
+        left->goUp();
+        QTRY_COMPARE(model->get(0).value("name").toString(), QStringLiteral("implicit"));
+        QGuiApplication::clipboard()->setText(QStringLiteral("clipboard sentinel"));
+        QTest::keyClick(f.window, Qt::Key_C, Qt::ControlModifier);
+        QCOMPARE(QGuiApplication::clipboard()->text(), QStringLiteral("clipboard sentinel"));
+        QVERIFY(QMetaObject::invokeMethod(f.leftPane, "showFileMenu", Q_ARG(QVariant, model->get(0)),
+                                          Q_ARG(QVariant, home.path()), Q_ARG(QVariant, QVariant()),
+                                          Q_ARG(QVariant, QVariant()), Q_ARG(QVariant, false)));
+        QVERIFY(!f.leftPane->property("localEffects").toBool());
+        QVERIFY(!menu->property("visible").toBool());
+        auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        QVERIFY(QMetaObject::invokeMethod(f.leftPane, "focusView"));
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), static_cast<QObject *>(f.leftPane));
+        QVERIFY(f.windows->openTab(f.window, f.leftPane, home.path()));
+        QTRY_COMPARE(tabs().size(), 2);
+        QObject *otherTab = tabs().at(1).value<QObject *>();
+        QVERIFY(otherTab);
+        auto *otherBackend = otherTab->property("paneBackend").value<Backend *>();
+        QVERIFY(otherBackend && !otherBackend->archiveLocation());
+        QCOMPARE(otherBackend->path(), home.path());
+        QVERIFY(QDir(home.path()).mkdir("other"));
+        const QString otherZip = home.filePath("other/sample.zip");
+        QVERIFY(QFile::copy(archivePath, otherZip));
+        otherBackend->exploreZip(otherZip);
+        QTRY_VERIFY(otherBackend->archiveLocation());
+        QVERIFY(otherBackend->folder()->get(0).value("archiveId").toString() != implicitId);
+        otherBackend->openArchiveItem(implicitId);
+        QCOMPARE(otherBackend->folder()->get(0).value("name").toString(), QStringLiteral("implicit"));
+        QVERIFY(f.windows->selectTab(f.window, f.leftPane));
+        QVERIFY(left->archiveLocation());
+        QCOMPARE(model->get(0).value("archiveId").toString(), implicitId);
+        QVERIFY(!right->archiveLocation());
+        left->goUp();
+        QTRY_VERIFY(!left->archiveLocation());
+        QCOMPARE(left->path(), home.path());
+        QCOMPARE(f.leftPane->property("viewMode"), ordinaryView);
+        left->open(home.filePath("broken.zip"));
+        QTRY_VERIFY(!left->archiveLoading());
+        QTRY_VERIFY(!left->message().isEmpty());
+        QVERIFY(!left->archiveLocation());
+        QCOMPARE(left->path(), home.path());
+        QVERIFY(bytes.open(QIODevice::ReadOnly));
+        QCOMPARE(bytes.readAll(), original);
+        bytes.close();
+        QVERIFY(QFile::rename(archivePath, home.filePath("saved.zip")));
+        QVERIFY(QFile::copy(otherZip, archivePath));
+        left->exploreZip(archivePath);
+        QTRY_VERIFY(left->archiveLocation());
+        const QString replacementId = model->get(0).value("archiveId").toString();
+        QVERIFY(!replacementId.isEmpty() && replacementId != implicitId);
+        left->openArchiveItem(implicitId);
+        QCOMPARE(model->get(0).value("name").toString(), QStringLiteral("implicit"));
+        bytes.close();
+        QFile ordinary(home.filePath("ordinary.txt"));
+        QVERIFY(ordinary.open(QIODevice::ReadOnly));
+        QCOMPARE(ordinary.readAll(), QByteArray("unchanged"));
+        QCOMPARE(right->path(), home.path());
+        QVERIFY(!right->archiveLocation());
+    }
+
+    void folderSizesAppearInListAndPreserveSelection()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkdir("small"));
+        QVERIFY(QDir(home.path()).mkdir("large"));
+        write(home.filePath("small/a.txt"), "abc");
+        QVERIFY(QDir(home.filePath("small")).mkdir("inner"));
+        write(home.filePath("small/inner/child.txt"), "1234567");
+        write(home.filePath("large/a.txt"), "123456789");
+        write(home.filePath("large/b.txt"), "12");
+        write(home.filePath("loose.txt"), "12345");
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 640), 3);
+        QVERIFY(f.ready);
+        auto *model = f.backend->folder();
+        const auto large = home.filePath("large");
+        const auto row = [&] { return model->indexOfPath(large); };
+        QTRY_VERIFY(row() >= 0);
+        QTRY_COMPARE(model->get(row()).value("folderSizeState").toString(), QStringLiteral("known"));
+        QCOMPARE(model->get(row()).value("folderTotalBytes").toLongLong(), 11LL);
+        QQuickItem *largeRow = nullptr;
+        QTRY_VERIFY((largeRow = findVisibleItem(f.window->contentItem(), [&](QQuickItem *item) {
+            return item->property("path").toString() == large && item->property("detailed").toBool();
+        })) != nullptr);
+        QTRY_COMPARE(largeRow->property("folderSizeLabel").toString(), QStringLiteral("11 B"));
+        QCOMPARE(largeRow->property("folderDetails").toString(), QStringLiteral("11 B · 2 items"));
+        auto *count = largeRow->findChild<QQuickItem *>("rowCount");
+        QVERIFY(count && count->isVisible());
+        QCOMPARE(count->property("text").toString(), QStringLiteral("2 items"));
+        f.backend->folder()->selectOnly(row());
+        auto *list = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->inherits("QQuickListView") && item->property("currentIndex").isValid()
+                && item->metaObject()->indexOfMethod("select(QVariant,QVariant)") >= 0;
+        });
+        QVERIFY(list);
+        QVERIFY(QMetaObject::invokeMethod(list, "select", Q_ARG(QVariant, row()), Q_ARG(QVariant, false)));
+        f.backend->setFoldersFirst(false);
+        f.backend->chooseSort(QStringLiteral("size"));
+        QTRY_COMPARE(model->get(0).value("path").toString(), home.filePath("loose.txt"));
+        QTRY_COMPARE(model->get(1).value("path").toString(), large);
+        QTRY_COMPARE(model->get(2).value("path").toString(), home.filePath("small"));
+        QTRY_COMPARE(model->selectedPaths(), QStringList({large}));
+        QTRY_COMPARE(model->get(list->property("currentIndex").toInt()).value("path").toString(), large);
+        QVERIFY(model->indexOfPath(home.filePath("loose.txt")) >= 0);
+        model->setExpanded(model->indexOfPath(home.filePath("small")), true);
+        QTRY_VERIFY(model->indexOfPath(home.filePath("small/inner")) >= 0);
+        QTRY_COMPARE(model->get(model->indexOfPath(home.filePath("small/inner")))
+                         .value("folderSizeState").toString(), QStringLiteral("known"));
+        QCOMPARE(model->get(model->indexOfPath(home.filePath("small/inner")))
+                     .value("folderTotalBytes").toLongLong(), 7LL);
+        QTRY_COMPARE(model->get(0).value("path").toString(), home.filePath("loose.txt"));
+        QCOMPARE(model->get(1).value("path").toString(), large);
+        QCOMPARE(model->get(2).value("path").toString(), home.filePath("small"));
+        QCOMPARE(model->get(3).value("path").toString(), home.filePath("small/a.txt"));
+        QCOMPARE(model->get(4).value("path").toString(), home.filePath("small/inner"));
+        QCOMPARE(model->selectedPaths(), QStringList({large}));
+        QCOMPARE(model->get(list->property("currentIndex").toInt()).value("path").toString(), large);
+    }
+    void folderSizeSortCoalescesAndPreservesRangeAnchor()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkdir("a-small"));
+        QVERIFY(QDir(home.path()).mkdir("z-large"));
+        write(home.filePath("a-small/data"), "x");
+        write(home.filePath("z-large/data"), "123456789");
+        for (int i = 0; i < 60; ++i)
+            write(home.filePath(QStringLiteral("file%1").arg(i, 2, 10, QLatin1Char('0'))), "12345");
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1000, 620), 62);
+        QVERIFY(f.ready);
+        auto *model = f.backend->folder();
+        auto *list = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->inherits("QQuickListView") && item->metaObject()->indexOfMethod("select(QVariant,QVariant)") >= 0;
+        });
+        QVERIFY(list);
+        list->setProperty("contentY", list->property("contentHeight").toReal() - list->height());
+        QTRY_VERIFY(list->property("contentY").toReal() > 0);
+        model->setFolderSizeReorderDeferred(true);
+        QSignalSpy commits(model, &FolderModel::folderSizeOrderChanged);
+        f.backend->setFoldersFirst(false);
+        f.backend->chooseSort(QStringLiteral("size"));
+        model->setFolderSizeRange(60, 61);
+        const QString small = home.filePath("a-small");
+        const QString large = home.filePath("z-large");
+        QTRY_COMPARE(model->get(model->indexOfPath(small)).value("folderSizeState").toString(), QStringLiteral("known"));
+        QTRY_COMPARE(model->get(model->indexOfPath(large)).value("folderSizeState").toString(), QStringLiteral("known"));
+        QTRY_VERIFY(!model->loading());
+        QTRY_COMPARE(model->get(60).value("path").toString(), small);
+        QTRY_COMPARE(model->get(61).value("path").toString(), large);
+        QTRY_COMPARE(model->get(60).value("folderSizeState").toString(), QStringLiteral("known"));
+        QTRY_COMPARE(model->get(61).value("folderSizeState").toString(), QStringLiteral("known"));
+        QCOMPARE(commits.size(), 0);
+        QVERIFY(QMetaObject::invokeMethod(list, "focusView"));
+        QTRY_VERIFY(list->hasActiveFocus());
+        QTest::keyClick(f.window, Qt::Key_End);
+        QTest::keyClick(f.window, Qt::Key_Up);
+        QTest::keyClick(f.window, Qt::Key_Down, Qt::ShiftModifier);
+        QTRY_COMPARE(model->get(list->property("currentIndex").toInt()).value("path").toString(), large);
+        QTRY_COMPARE(model->selectedCount(), 2);
+        QVERIFY(model->selectedPaths().contains(small));
+        QVERIFY(model->selectedPaths().contains(large));
+        const qreal offset = list->property("contentY").toReal();
+        model->setFolderSizeReorderDeferred(false);
+        QTRY_COMPARE(commits.size(), 1);
+        QCOMPARE(model->get(60).value("path").toString(), large);
+        QCOMPARE(model->get(61).value("path").toString(), small);
+        QCOMPARE(model->get(list->property("currentIndex").toInt()).value("path").toString(), large);
+        QCOMPARE(model->selectedCount(), 2);
+        QVERIFY(model->selectedPaths().contains(small));
+        QVERIFY(model->selectedPaths().contains(large));
+        QCOMPARE(list->property("contentY").toReal(), offset);
+        QVERIFY(list->hasActiveFocus());
+        QTest::keyClick(f.window, Qt::Key_Up, Qt::ShiftModifier);
+        QTRY_COMPARE(model->selectedCount(), 3);
+        QVERIFY(model->selectedPaths().contains(small));
+        QVERIFY(model->selectedPaths().contains(large));
+        QVERIFY(model->selectedPaths().contains(model->get(59).value("path").toString()));
+        const QString cursor = model->get(list->property("currentIndex").toInt()).value("path").toString();
+        const QStringList selected = model->selectedPaths();
+        QSignalSpy resets(model, &QAbstractItemModel::modelReset);
+        QSignalSpy loaded(model, &FolderModel::loaded);
+        model->reload();
+        QTRY_VERIFY(!loaded.isEmpty());
+        QCOMPARE(resets.size(), 0);
+        QCOMPARE(commits.size(), 1);
+        QCOMPARE(model->get(60).value("path").toString(), large);
+        QCOMPARE(model->get(61).value("path").toString(), small);
+        QCOMPARE(model->get(list->property("currentIndex").toInt()).value("path").toString(), cursor);
+        QCOMPARE(model->selectedPaths(), selected);
+    }
+
+    void navigationTabsKeepTheWindowLayoutStable()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        write(home.filePath("example.txt"), "example");
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1000, 620), 1);
+        QVERIFY(f.ready);
+        QVERIFY(f.window->flags().testFlag(Qt::FramelessWindowHint));
+        auto *strip = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->metaObject()->indexOfMethod("focusTabs()") >= 0;
+        });
+        QVERIFY(strip);
+        QVERIFY(strip->height() > 0);
+        QVERIFY(strip->height() < qRound(36 * f.theme.textScale()));
+        auto *viewport = findVisibleItem(strip, [](QQuickItem *item) {
+            return item->inherits("QQuickFlickable");
+        });
+        QVERIFY(viewport);
+        QCOMPARE(viewport->width(), strip->width());
+        const auto geometryInWindow = [](QQuickItem *item) {
+            return QRectF(item->mapToScene(QPointF()), item->size());
+        };
+        for (const char *name : {"minimizeWindow", "maximizeWindow", "closeWindow"}) {
+            auto *button = f.window->findChild<QQuickItem *>(QString::fromLatin1(name));
+            QVERIFY(button && button->isVisible());
+            QCOMPARE(button->height(), strip->height());
+            QVERIFY(geometryInWindow(button).left() >= geometryInWindow(strip).right());
+        }
+        const auto currentPane = [&] { return f.window->property("leftPane").value<QQuickItem *>(); };
+        const auto tabCount = [&] { return f.window->property("navigation").toMap().value("tabs").toList().size(); };
+        QCOMPARE(tabCount(), 1);
+        QVERIFY(currentPane());
+        QTRY_VERIFY(currentPane()->height() > 0);
+        const QRectF paneGeometry = geometryInWindow(currentPane());
+        const QRectF sidebarGeometry = geometryInWindow(f.sidebar);
+        const QRectF stripGeometry = geometryInWindow(strip);
+
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(tabCount(), 2);
+        QTRY_VERIFY(currentPane() && currentPane() != f.leftPane);
+        QTRY_COMPARE(geometryInWindow(currentPane()), paneGeometry);
+        QCOMPARE(geometryInWindow(f.sidebar), sidebarGeometry);
+        QCOMPARE(geometryInWindow(strip), stripGeometry);
+        QTest::keyClick(f.window, Qt::Key_W, Qt::ControlModifier);
+        QTRY_COMPARE(tabCount(), 1);
+        QTRY_COMPARE(currentPane(), f.leftPane);
+        QCOMPARE(geometryInWindow(currentPane()), paneGeometry);
+        QCOMPARE(geometryInWindow(f.sidebar), sidebarGeometry);
+        QCOMPARE(geometryInWindow(strip), stripGeometry);
+        QVERIFY(strip->isVisible());
+    }
+
+    void navigationTabsKeepOrderHistoryAndSelection()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkpath("one/shared"));
+        QVERIFY(QDir(home.path()).mkpath("two/shared"));
+        write(home.filePath("one/shared/a.txt"), "a");
+        write(home.filePath("two/shared/b.txt"), "b");
+        FolioWindowFixture f(home.path(), home.filePath("one/shared"), QStringLiteral("list"), QSize(1000, 620), 1);
+        QVERIFY(f.ready);
+        auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        auto paneAt = [&](int index) { return tabs().at(index).value<QObject *>(); };
+        QCOMPARE(tabs().size(), 1);
+        QPointer<QObject> first = paneAt(0);
+        auto *firstBackend = first->property("paneBackend").value<Backend *>();
+        QVERIFY(firstBackend);
+        QVERIFY(!f.windows->openTab(f.window, first, home.filePath("missing")));
+        QCOMPARE(tabs().size(), 1);
+        firstBackend->folder()->selectOnly(firstBackend->folder()->indexOfPath(home.filePath("one/shared/a.txt")));
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().size(), 2);
+        QPointer<QObject> second = paneAt(1);
+        QVERIFY(second && second != first);
+        auto *secondBackend = second->property("paneBackend").value<Backend *>();
+        QVERIFY(secondBackend && secondBackend != firstBackend);
+        QCOMPARE(secondBackend->path(), home.filePath("one/shared"));
+        secondBackend->navigate(home.filePath("two/shared"));
+        QTRY_COMPARE(secondBackend->path(), home.filePath("two/shared"));
+        QTRY_VERIFY(secondBackend->folder()->indexOfPath(home.filePath("two/shared/b.txt")) >= 0);
+        secondBackend->folder()->selectOnly(secondBackend->folder()->indexOfPath(home.filePath("two/shared/b.txt")));
+        auto *strip = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->metaObject()->indexOfMethod("focusTabs()") >= 0;
+        });
+        QVERIFY(strip);
+        QQuickItem *firstButton = nullptr;
+        QTRY_VERIFY((firstButton = findVisibleItem(strip, [&](QQuickItem *item) {
+            return item->property("selected").isValid() && item->property("modelData").value<QObject *>() == first;
+        })) != nullptr);
+        const auto tabLabel = firstButton->mapToScene(QPointF(firstButton->width() / 3, firstButton->height() / 2));
+        QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, tabLabel.toPoint());
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), first.data());
+        QCOMPARE(firstBackend->folder()->selectedPaths(), QStringList({home.filePath("one/shared/a.txt")}));
+        QVERIFY(QMetaObject::invokeMethod(strip, "focusTabs"));
+        QTRY_VERIFY(strip->hasActiveFocus());
+        QTest::keyClick(f.window, Qt::Key_Right);
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), second.data());
+        QTRY_VERIFY(strip->hasActiveFocus());
+        QTest::keyClick(f.window, Qt::Key_Left, Qt::ControlModifier);
+        QTRY_COMPARE(paneAt(0), second.data());
+        QCOMPARE(paneAt(1), first.data());
+        QCOMPARE(secondBackend->folder()->selectedPaths(), QStringList({home.filePath("two/shared/b.txt")}));
+        secondBackend->back();
+        QTRY_COMPARE(secondBackend->path(), home.filePath("one/shared"));
+        secondBackend->forward();
+        QTRY_COMPARE(secondBackend->path(), home.filePath("two/shared"));
+        QTest::keyClick(f.window, Qt::Key_W, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().size(), 1);
+        QCOMPARE(paneAt(0), first.data());
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), first.data());
+        QTest::keyClick(f.window, Qt::Key_W, Qt::ControlModifier);
+        QTRY_VERIFY(!f.window);
+    }
+
+    void navigationTabCloseDrainsWorkAndRefusesClash()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkdir("dest"));
+        write(home.filePath("source.txt"), "new");
+        write(home.filePath("dest/source.txt"), "old");
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1000, 620), 2);
+        QVERIFY(f.ready);
+        auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().size(), 2);
+        QPointer<QObject> pane = tabs().at(1).value<QObject *>();
+        QVERIFY(pane);
+        QObject *first = tabs().at(0).value<QObject *>();
+        QVERIFY(f.windows->selectTab(f.window, first));
+        QPointer<FileOps> ops = pane->property("paneFileOps").value<FileOps *>();
+        QVERIFY(ops);
+        ops->dropInto({QUrl::fromLocalFile(home.filePath("source.txt"))}, home.filePath("dest"));
+        QTRY_VERIFY(!ops->clash().isEmpty());
+        QVERIFY(!f.windows->closeTab(f.window, pane));
+        QCOMPARE(tabs().size(), 2);
+        QVERIFY(pane && ops && !ops->clash().isEmpty());
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), first);
+        QVERIFY(pane->property("tabAttention").toBool());
+        QFile existing(home.filePath("dest/source.txt"));
+        QVERIFY(existing.open(QIODevice::ReadOnly));
+        QCOMPARE(existing.readAll(), QByteArray("old"));
+        existing.close();
+        QVERIFY(f.windows->selectTab(f.window, pane));
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), pane.data());
+        QTest::keyClick(f.window, Qt::Key_Escape);
+        QTRY_VERIFY(ops->clash().isEmpty());
+        QVERIFY(QDir(home.path()).mkdir("other"));
+        ops->dropInto({QUrl::fromLocalFile(home.filePath("source.txt"))}, home.filePath("other"));
+        QVERIFY(!ops->busy().isEmpty());
+        QVERIFY(f.windows->closeTab(f.window, pane));
+        QCOMPARE(tabs().size(), 1);
+        QTRY_VERIFY(QFile::exists(home.filePath("other/source.txt")));
+        QFile copied(home.filePath("other/source.txt"));
+        QVERIFY(copied.open(QIODevice::ReadOnly));
+        QCOMPARE(copied.readAll(), QByteArray("new"));
+    }
+
+    void navigationTabStripKeepsSelectionVisibleInCompactRtl()
+    {
+        const auto originalDirection = QGuiApplication::layoutDirection();
+        const auto restore = qScopeGuard([originalDirection] { QGuiApplication::setLayoutDirection(originalDirection); });
+        QGuiApplication::setLayoutDirection(Qt::LeftToRight);
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(720, 500), 0);
+        QVERIFY(f.ready);
+        auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        for (int count = 2; count <= 6; ++count) {
+            QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+            QTRY_COMPARE(tabs().size(), count);
+        }
+        auto *strip = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->metaObject()->indexOfMethod("focusTabs()") >= 0;
+        });
+        QVERIFY(strip);
+        auto *viewport = findVisibleItem(strip, [](QQuickItem *item) {
+            return item->property("contentX").isValid() && item->property("contentWidth").isValid();
+        });
+        QVERIFY(viewport);
+        QTRY_VERIFY(viewport->property("contentWidth").toReal() > viewport->width());
+        const auto selectedIsVisible = [&] {
+            auto *selected = findVisibleItem(strip, [](QQuickItem *item) {
+                return item->property("selected").toBool() && item->property("modelData").isValid();
+            });
+            if (!selected)
+                return false;
+            const qreal left = selected->mapToItem(viewport, QPointF()).x();
+            return left >= -1 && left + selected->width() <= viewport->width() + 1;
+        };
+        QTRY_VERIFY(selectedIsVisible());
+        QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+        QTRY_VERIFY(selectedIsVisible());
+        QVERIFY(QMetaObject::invokeMethod(strip, "focusTabs"));
+        QTRY_VERIFY(strip->hasActiveFocus());
+        auto *previous = tabs().at(4).value<QObject *>();
+        QVERIFY(previous);
+        QTest::keyClick(f.window, Qt::Key_Right);
+        QTRY_COMPARE(f.window->property("leftPane").value<QObject *>(), previous);
+        QTRY_VERIFY(strip->hasActiveFocus());
+        QTest::keyClick(f.window, Qt::Key_Right, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().at(3).value<QObject *>(), previous);
+        QCOMPARE(f.window->property("leftPane").value<QObject *>(), previous);
+        QTRY_VERIFY(selectedIsVisible());
+    }
+
+    void navigationSplitStateAndActivePaneArePerTab()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkpath("left"));
+        QVERIFY(QDir(home.path()).mkpath("right"));
+        write(home.filePath("left/transfer.txt"), "transfer between panes");
+        write(home.filePath("left/move.txt"), "move between panes");
+        write(home.filePath("left/drop.txt"), "drop between panes");
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 640), 2);
+        QVERIFY(f.ready);
+        auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        QPointer<QObject> first = tabs().at(0).value<QObject *>();
+        QTest::keyClick(f.window, Qt::Key_N, Qt::ControlModifier | Qt::AltModifier);
+        QTRY_VERIFY(f.window->property("split").toBool());
+        QPointer<QObject> firstRight = f.window->property("rightPane").value<QObject *>();
+        QVERIFY(firstRight);
+        auto *firstRightItem = qobject_cast<QQuickItem *>(firstRight.data());
+        QVERIFY(firstRightItem);
+        QTRY_VERIFY(firstRightItem->window() == f.window && firstRightItem->width() > 0);
+        auto *firstRightBackend = firstRight->property("paneBackend").value<Backend *>();
+        QVERIFY(firstRightBackend);
+        firstRightBackend->navigate(home.filePath("right"));
+        QTRY_COMPARE(firstRightBackend->path(), home.filePath("right"));
+        QVERIFY(QMetaObject::invokeMethod(firstRight, "focusView"));
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), firstRight.data());
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().size(), 2);
+        QPointer<QObject> second = tabs().at(1).value<QObject *>();
+        QVERIFY(second && second != first);
+        QVERIFY(!f.window->property("split").toBool());
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), second.data());
+        auto *secondBackend = second->property("paneBackend").value<Backend *>();
+        QVERIFY(secondBackend);
+        secondBackend->navigate(home.filePath("left"));
+        QTRY_COMPARE(secondBackend->path(), home.filePath("left"));
+        QTest::keyClick(f.window, Qt::Key_N, Qt::ControlModifier | Qt::AltModifier);
+        QTRY_VERIFY(f.window->property("split").toBool());
+        QPointer<QObject> secondRight = f.window->property("rightPane").value<QObject *>();
+        QVERIFY(secondRight && secondRight != firstRight);
+        QVERIFY(f.windows->moveTab(f.window, first, 1));
+        QVERIFY(f.windows->selectTab(f.window, first));
+        QCOMPARE(f.window->property("leftPane").value<QObject *>(), first.data());
+        QCOMPARE(f.window->property("rightPane").value<QObject *>(), firstRight.data());
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), firstRight.data());
+        QCOMPARE(firstRightBackend->path(), home.filePath("right"));
+        f.leftBackend->navigate(home.filePath("left"));
+        QTRY_VERIFY(f.leftBackend->folder()->indexOf("transfer.txt") >= 0);
+        f.leftBackend->folder()->selectOnly(f.leftBackend->folder()->indexOf("transfer.txt"));
+        QVERIFY(QMetaObject::invokeMethod(first, "focusView"));
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), first.data());
+        QTest::keyClick(f.window, Qt::Key_C, Qt::ControlModifier);
+        QVERIFY(QMetaObject::invokeMethod(firstRight, "focusView"));
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), firstRight.data());
+        QTest::keyClick(f.window, Qt::Key_V, Qt::ControlModifier);
+        QTRY_VERIFY(QFile::exists(home.filePath("right/transfer.txt")));
+        QFile pasted(home.filePath("right/transfer.txt"));
+        QVERIFY(pasted.open(QIODevice::ReadOnly));
+        QCOMPARE(pasted.readAll(), QByteArray("transfer between panes"));
+        QVERIFY(QFile::exists(home.filePath("left/transfer.txt")));
+        QVERIFY(QMetaObject::invokeMethod(first, "focusView"));
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), first.data());
+        f.leftBackend->folder()->selectOnly(f.leftBackend->folder()->indexOf("move.txt"));
+        QTest::keyClick(f.window, Qt::Key_X, Qt::ControlModifier);
+        QVERIFY(QMetaObject::invokeMethod(firstRight, "focusView"));
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), firstRight.data());
+        QTest::keyClick(f.window, Qt::Key_V, Qt::ControlModifier);
+        QTRY_VERIFY(QFile::exists(home.filePath("right/move.txt")) && !QFile::exists(home.filePath("left/move.txt")));
+        auto *rightOps = firstRight->property("paneFileOps").value<FileOps *>();
+        QVERIFY(rightOps);
+        QTRY_VERIFY(rightOps->busy().isEmpty());
+        QTest::keyClick(f.window, Qt::Key_Z, Qt::ControlModifier);
+        QTRY_VERIFY(QFile::exists(home.filePath("left/move.txt")) && !QFile::exists(home.filePath("right/move.txt")));
+        QTRY_VERIFY(rightOps->busy().isEmpty() && rightOps->queued() == 0);
+        QQuickItem *dropTarget = nullptr;
+        const auto findDrop = [&] {
+            dropTarget = findVisibleItem(firstRightItem, [&](QQuickItem *item) {
+                return item->property("folder").toString() == home.filePath("right")
+                    && item->property("containsDrag").isValid() && item->property("items").isValid();
+            });
+            return dropTarget != nullptr;
+        };
+        QTRY_VERIFY(findDrop());
+        const auto point = dropTarget->mapToScene(QPointF(dropTarget->width() / 2, dropTarget->height() - 24));
+        QMimeData payload;
+        payload.setUrls({QUrl::fromLocalFile(home.filePath("left/drop.txt"))});
+        QDragEnterEvent enter(point, Qt::CopyAction | Qt::MoveAction, &payload, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(f.window, &enter);
+        QVERIFY(enter.isAccepted());
+        QDropEvent drop(point, Qt::CopyAction | Qt::MoveAction, &payload, Qt::LeftButton, Qt::NoModifier);
+        QGuiApplication::sendEvent(f.window, &drop);
+        QVERIFY(drop.isAccepted());
+        QTRY_VERIFY(QFile::exists(home.filePath("right/drop.txt")));
+        QTRY_VERIFY(rightOps->busy().isEmpty() && rightOps->queued() == 0);
+        QFile dropped(home.filePath("right/drop.txt"));
+        QVERIFY(dropped.open(QIODevice::ReadOnly));
+        QCOMPARE(dropped.readAll(), QByteArray("drop between panes"));
+        QCOMPARE(QFile::exists(home.filePath("left/drop.txt")), drop.dropAction() != Qt::MoveAction);
+        QVERIFY(!QFile::exists(home.filePath("drop.txt")));
+        QVERIFY(f.windows->selectTab(f.window, second));
+        QCOMPARE(f.window->property("rightPane").value<QObject *>(), secondRight.data());
+        QCOMPARE(secondBackend->path(), home.filePath("left"));
+        QTest::keyClick(f.window, Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
+        QTRY_VERIFY(!f.window->property("split").toBool());
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), second.data());
+        QVERIFY(f.windows->selectTab(f.window, first));
+        QVERIFY(f.window->property("split").toBool());
+        QCOMPARE(f.window->property("rightPane").value<QObject *>(), firstRight.data());
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), firstRight.data());
+        QCOMPARE(firstRightBackend->path(), home.filePath("right"));
+    }
+
     void dragPicturesKeepTheLatestImage()
     {
         QQmlEngine engine;
@@ -372,7 +1473,7 @@ private slots:
         });
         QVERIFY(flick);
         QVERIFY(firstCrumb->mapToItem(flick, QPointF(0, 0)).x() >= 0.0);
-        QCOMPARE(firstCrumb->parentItem()->mapToScene(QPointF(0, 0)).x(), 26.0);
+        QCOMPARE(firstCrumb->parentItem()->mapToScene(QPointF(0, 0)).x(), 20.0);
         const QPointF first = crumbAt(home.path());
         QVERIFY(first.x() >= 0);
         QDragEnterEvent enterFirst(first, Qt::CopyAction | Qt::LinkAction, &more, Qt::LeftButton, Qt::NoModifier);
@@ -4521,10 +5622,13 @@ private slots:
         })) != nullptr);
         QTRY_VERIFY(rightList->width() >= 300);
 
-        const auto findArrow = [&](const QString &itemPath) -> QQuickItem * {
-            QQuickItem *row = findVisibleItem(rightList, [&](QQuickItem *item) {
+        const auto findRow = [&](const QString &itemPath) {
+            return findVisibleItem(rightList, [&](QQuickItem *item) {
                 return item->property("path").toString() == itemPath && item->property("tree").toBool();
             });
+        };
+        const auto findArrow = [&](const QString &itemPath) -> QQuickItem * {
+            QQuickItem *row = findRow(itemPath);
             return row ? findVisibleItem(row, [](QQuickItem *item) {
                 return item->property("name").toString() == "forward";
             }) : nullptr;
@@ -4556,6 +5660,31 @@ private slots:
         QTRY_VERIFY(!f.sidebar->hasActiveFocus());
         QTRY_VERIFY(rightList->hasActiveFocus());
         QTRY_VERIFY(f.rightPane->property("fileKeys").toBool());
+
+        // Rapid presses belong to the arrow, not the folder row
+        auto *folder = f.rightBackend->folder();
+        const QString sub = dir.filePath("sub");
+        auto *row = findRow(sub);
+        QVERIFY(row);
+        QSignalSpy clicked(row, SIGNAL(clicked(int)));
+        QSignalSpy activated(row, SIGNAL(activated()));
+        QVERIFY(clicked.isValid() && activated.isValid());
+        const QPoint center = arrow->mapToScene(QPointF(arrow->width() / 2, arrow->height() / 2)).toPoint();
+        QTest::mouseDClick(f.window, Qt::LeftButton, Qt::NoModifier, center);
+        for (int press = 0; press < 3; ++press) {
+            const bool wasExpanded = folder->isExpanded(0);
+            QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier, center);
+            QCOMPARE(folder->isExpanded(0), !wasExpanded);
+        }
+        QCOMPARE(f.rightBackend->path(), dir.path());
+        QVERIFY(clicked.isEmpty() && activated.isEmpty());
+
+        // The picture still opens the folder on a double-click
+        auto *picture = row->findChild<QQuickItem *>("picture");
+        QVERIFY(picture);
+        const QPoint pictureCenter = picture->mapToScene(QPointF(picture->width() / 2, picture->height() / 2)).toPoint();
+        QTest::mouseDClick(f.window, Qt::LeftButton, Qt::NoModifier, pictureCenter);
+        QTRY_COMPARE(f.rightBackend->path(), sub);
     }
 
     void helpOverlayListsHomeEndAndAltD()
@@ -6246,12 +7375,12 @@ private slots:
         QCOMPARE(viewBtn->property("glyph").toString(), QStringLiteral("list"));
         QCOMPARE(sortBtn->property("glyph").toString(), QStringLiteral("sort-size"));
 
-        // 3. Closing the active right split pane (Ctrl+W) rebinds ViewButtons cleanly to leftPane.
+        // 3. Closing the active right split pane (Ctrl+Shift+W) rebinds ViewButtons cleanly to leftPane.
         QMetaObject::invokeMethod(f.rightPane, "focusView");
         QTRY_COMPARE(f.window->property("activePane").value<QQuickItem *>(), f.rightPane);
         QCOMPARE(viewBtn->property("glyph").toString(), QStringLiteral("grid"));
         QCOMPARE(sortBtn->property("glyph").toString(), QStringLiteral("sort-newest"));
-        QTest::keyClick(f.window, Qt::Key_W, Qt::ControlModifier);
+        QTest::keyClick(f.window, Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
         QTRY_VERIFY(!f.window->property("split").toBool());
         QCOMPARE(f.window->property("activePane").value<QQuickItem *>(), f.leftPane);
         QCOMPARE(viewBtn->property("glyph").toString(), QStringLiteral("list"));
@@ -7070,6 +8199,7 @@ private slots:
         auto *bar = window->findChild<QQuickItem *>("bar");
         auto *sidebar = window->findChild<QQuickItem *>("sidebar");
         QVERIFY(bar && sidebar);
+        QCOMPARE(bar->height(), 46.0);
 
         // 1. PathBar: no dead right-side spacer when closable is false; back/forward
         // sit flush against the right margin and crumbsFlick stretches right up to them.
@@ -7110,6 +8240,7 @@ private slots:
         QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
         QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 1.5, 2000);
         QCoreApplication::processEvents();
+        QCOMPARE(bar->height(), 69.0);
         QCOMPARE(buttons->implicitHeight(), 39.0);
         QCOMPARE(sidebar->height() - sidebarFlick->height(), buttons->implicitHeight() + 24.0);
 

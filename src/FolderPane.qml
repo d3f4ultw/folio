@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import "Format.js" as Format
 
 // One folder pane: its path bar, problems banner and the files (grid,
 // list or columns), with its own menu and dialogs. A window
@@ -12,8 +13,15 @@ FocusScope {
 
     // The window this pane is in, for the state the panes share.
     readonly property var host: ApplicationWindow.window
-    readonly property bool active: !!host && host.activePane === pane
+    property bool tabShown: true
+    property var tabPrimary: pane
+    property var tabMate: null
+    readonly property bool tabAttention: asking || !!(tabMate && tabMate.asking)
+    visible: tabShown
+    enabled: tabShown
+    readonly property bool active: tabShown && !!host && host.activePane === pane
     readonly property var paneBackend: backend
+    readonly property real pathBarHeight: pathBar.implicitHeight
     readonly property var paneFileOps: fileOps
     property bool closable: false
     signal closeRequested()
@@ -49,17 +57,38 @@ FocusScope {
     // remembered between launches; the right pane of a split starts with
     // the view of the pane it was split from.
     property string viewMode: host ? host.viewMode : "columns"
-    onViewModeChanged: if (host && !closable) host.viewMode = viewMode
+    readonly property string displayedViewMode: backend.archiveLocation ? "list" : viewMode
+    readonly property bool localEffects: !backend.archiveLocation
+    onLocalEffectsChanged: {
+        if (!localEffects && fileMenuLoader.item) fileMenuLoader.item.close()
+        if (localEffects) archiveMenu.close()
+    }
+    function itemKey(item) { return item.archiveId || item.path || "" }
+    function openEntry(item) {
+        if (item.archiveId)
+            backend.openArchiveItem(item.archiveId)
+        else if (localEffects && item.path)
+            backend.open(item.path)
+    }
+    onViewModeChanged: if (host && tabShown && !closable && localEffects) host.viewMode = viewMode
     // How big the grid's tiles are, in steps (Ctrl+= / Ctrl+- / Ctrl+0, or
     // Ctrl+scroll), shared and remembered the same way as the view.
     property real zoom: host ? host.zoom : 1
-    onZoomChanged: if (host && !closable) host.zoom = zoom
+    onZoomChanged: if (host && tabShown && !closable) host.zoom = zoom
+    function retainAppearance() {
+        const mode = viewMode
+        const scale = zoom
+        viewMode = mode
+        zoom = scale
+    }
     readonly property var zoomSteps: [0.75, 1, 1.25, 1.5, 2]
     function zoomBy(step) {
         const at = zoomSteps.indexOf(zoom)
         zoom = zoomSteps[Math.max(0, Math.min(zoomSteps.length - 1, (at < 0 ? 1 : at) + step))]
     }
     function cycleView() {
+        if (!localEffects)
+            return
         viewMode = viewMode === "columns" ? "list" : viewMode === "list" ? "grid" : "columns"
     }
 
@@ -84,10 +113,56 @@ FocusScope {
     readonly property bool asking: (!!dialogLoader.item && dialogLoader.item.visible)
                                 || !!fileOps.clash.name
                                 || backend.mounter.asking
-    onAskingChanged: if (!asking) focusView()
+    onAskingChanged: if (!asking && tabShown && (!host || !host.paneFocused || active)) focusView()
+    onTabShownChanged: if (!tabShown) {
+        if (fileMenuLoader.item) fileMenuLoader.item.close()
+        archiveMenu.close()
+    }
+    function activateOwner() {
+        if (!host)
+            return
+        if (host.activateOwner)
+            host.activateOwner(pane)
+        else {
+            host.raise()
+            host.requestActivate()
+        }
+    }
     function showFileMenu(item, folder, anchor, at, openedWithShift) {
+        if (!localEffects) {
+            if (!chooser) {
+                archiveMenu.targetId = item && item.archiveId ? item.archiveId : ""
+                archiveMenu.canCopy = !!item && !!item.archiveId && !item.isDir && item.kind !== "link"
+                archiveMenu.openAt(anchor, at)
+            }
+            return
+        }
         fileMenuLoader.active = true
+        fileMenuLoader.item.tabsEnabled = !!host && host.tabsEnabled === true
         fileMenuLoader.item.show(item, folder, anchor, at, openedWithShift === true)
+    }
+    FolioMenu {
+        id: archiveMenu
+        property string targetId: ""
+        property bool canCopy: false
+        FolioMenuItem {
+            text: qsTr("Copy")
+            keys: "Ctrl+C"
+            shown: archiveMenu.canCopy
+            onTriggered: backend.copyZipFiles(archiveMenu.targetId)
+        }
+        FolioMenuItem {
+            text: qsTr("Paste")
+            keys: "Ctrl+V"
+            enabled: fileOps.canPaste === true
+            onTriggered: backend.pasteIntoZip()
+        }
+        FolioMenuItem {
+            text: qsTr("Delete")
+            keys: "Delete"
+            shown: archiveMenu.targetId.length > 0
+            onTriggered: pane.confirmZipDelete(archiveMenu.targetId)
+        }
     }
     function openDialog(qml, init) {
         if (dialogLoader.item && dialogLoader.item.visible)
@@ -154,7 +229,7 @@ FocusScope {
     // Plugins' views list items, not files: there's nothing to copy, move,
     // rename, make, pin or preview there, only items to open.
     readonly property bool inView: backend.path.startsWith("plugin:")
-    readonly property bool fileKeys: keys && !inView
+    readonly property bool fileKeys: keys && !inView && localEffects
     Binding { target: backend.folder; property: "items"; value: (plugins.views[backend.path] || {}).items || [] }
     // In a file chooser, only the files that fit the app's filter.
     Binding { target: backend.folder; property: "filter"; value: chooser ? chooser.patterns : [] }
@@ -164,6 +239,14 @@ FocusScope {
             confirmDelete(paths)
         else
             fileOps.trash(paths)
+    }
+    function confirmZipDelete(id) {
+        const ids = backend.zipDeleteIds(id)
+        if (ids.length === 0)
+            return
+        openConfirm(qsTr("Delete from ZIP?"),
+                    qsTr("The selected items and their contents will be deleted from the ZIP. This can't be undone."),
+                    qsTr("Delete"), () => backend.deleteZipEntries(ids))
     }
     function confirmDelete(paths) {
         if (paths.length === 0)
@@ -193,8 +276,23 @@ FocusScope {
 
     // Whichever pane has the keyboard is the one keys and the sidebar
     // follow.
-    onActiveFocusChanged: if (activeFocus && host) host.activePane = pane
-    function focusView() { if (view.item) view.item.focusView() }
+    onActiveFocusChanged: {
+        if (activeFocus && tabShown && host) {
+            if (host.paneFocused)
+                host.paneFocused(pane)
+            else
+                host.activePane = pane
+        }
+    }
+    function focusView() { if (tabShown && view.item) view.item.focusView() }
+    function focusInteraction() {
+        if (!tabShown)
+            return
+        if (mountPrompt.item)
+            mountPrompt.item.focusPrompt()
+        else if (clashPrompt.item)
+            clashPrompt.item.focusPrompt()
+    }
     // Rename… in a sidebar folder's menu.
     function renameFolder(path) { openRename({ path: path, isDir: true }) }
     // A place picked in the sidebar: the columns start at it.
@@ -212,19 +310,31 @@ FocusScope {
     }
 
     Shortcut { sequence: "Space"; enabled: pane.fileKeys; onActivated: backend.togglePreview(pane.current.path || "") }
-    Shortcut { sequences: [StandardKey.Copy]; enabled: pane.fileKeys; onActivated: fileOps.copy(pane.selectedPaths()) }
+    Shortcut { sequences: [StandardKey.Copy]; enabled: pane.keys && !pane.inView && (pane.localEffects || !chooser); onActivated: {
+        if (pane.localEffects) fileOps.copy(pane.selectedPaths())
+        else backend.copyZipFiles(pane.current.archiveId || "")
+    } }
     // Ctrl+X alone: StandardKey.Cut is Shift+Delete too on Linux, which
     // deletes for good here.
     Shortcut { sequence: "Ctrl+X"; enabled: pane.fileKeys; onActivated: fileOps.cut(pane.selectedPaths()) }
-    Shortcut { sequences: [StandardKey.Paste]; enabled: pane.fileKeys; onActivated: fileOps.paste(backend.path) }
+    Shortcut { sequences: [StandardKey.Paste]; enabled: pane.keys && !pane.inView && (pane.localEffects || !chooser); onActivated: {
+        if (pane.localEffects) fileOps.paste(backend.path)
+        else backend.pasteIntoZip()
+    } }
     // "Yank": the selected path (or the folder's) as text, for a terminal.
     Shortcut { sequence: "Ctrl+Shift+C"; enabled: pane.fileKeys; onActivated: { const paths = pane.selectedPaths(); fileOps.yank(paths.length > 0 ? paths : [backend.path]) } }
-    Shortcut { sequence: "Delete"; enabled: pane.fileKeys; onActivated: pane.deleteSelected() }
+    Shortcut { sequence: "Delete"; enabled: pane.keys && !pane.inView && (pane.localEffects || !chooser); onActivated: {
+        if (pane.localEffects) pane.deleteSelected()
+        else pane.confirmZipDelete(pane.current.archiveId || "")
+    } }
     // Shift+Delete skips the trash, after asking.
-    Shortcut { sequence: "Shift+Del"; enabled: pane.fileKeys; onActivated: pane.confirmDelete(pane.selectedPaths()) }
+    Shortcut { sequence: "Shift+Del"; enabled: pane.keys && !pane.inView && (pane.localEffects || !chooser); onActivated: {
+        if (pane.localEffects) pane.confirmDelete(pane.selectedPaths())
+        else pane.confirmZipDelete(pane.current.archiveId || "")
+    } }
     Shortcut { sequence: "F2"; enabled: pane.fileKeys && !pane.inTrash; onActivated: if (pane.current.path) pane.openRename(pane.current) }
-    Shortcut { sequence: "Ctrl+Z"; enabled: pane.paneKeys; onActivated: fileOps.undo() }
-    Shortcut { sequences: ["Ctrl+Shift+Z", "Ctrl+Y"]; enabled: pane.paneKeys; onActivated: fileOps.redo() }
+    Shortcut { sequence: "Ctrl+Z"; enabled: pane.paneKeys && pane.localEffects; onActivated: fileOps.undo() }
+    Shortcut { sequences: ["Ctrl+Shift+Z", "Ctrl+Y"]; enabled: pane.paneKeys && pane.localEffects; onActivated: fileOps.redo() }
     Shortcut { sequences: [StandardKey.SelectAll]; enabled: pane.keys; onActivated: backend.folder.selectAll() }
     // Escape stops file work under way; otherwise it dismisses a problem
     // the banner says, narrows a selection of several back to the cursor,
@@ -248,11 +358,11 @@ FocusScope {
                 pathBar.endSearch()
         }
     }
-    Shortcut { sequence: "/"; enabled: pane.paneKeys && backend.path !== "recent:"; onActivated: pathBar.search() }
+    Shortcut { sequence: "/"; enabled: pane.paneKeys && pane.localEffects && backend.path !== "recent:"; onActivated: pathBar.search() }
     // The right-click menu from the keyboard, beside the selected item.
     function showKeyFileMenu(openedWithShift) {
         const anchor = view.item && view.item.menuAnchor ? view.item.menuAnchor() : null
-        pane.showFileMenu(pane.current.path ? pane.current : null, backend.path, anchor, null, openedWithShift)
+        pane.showFileMenu(pane.itemKey(pane.current) ? pane.current : null, backend.path, anchor, null, openedWithShift)
     }
     Shortcut { sequences: ["Alt+Return", "Alt+Enter", "Menu"]; enabled: pane.keys; onActivated: pane.showKeyFileMenu(false) }
     Shortcut { sequence: "Shift+F10"; enabled: pane.keys; onActivated: pane.showKeyFileMenu(true) }
@@ -263,14 +373,14 @@ FocusScope {
     Shortcut { sequences: ["Ctrl+L", "Alt+D"]; enabled: pane.viewKeys; onActivated: pathBar.editPath() }
     // Pins the selected folder, or the folder being shown when a file is
     // selected; pressed again, unpins it.
-    Shortcut { sequence: "Ctrl+P"; enabled: pane.viewKeys && !pane.inView; onActivated: pane.togglePin(pane.current.isDir ? pane.current.path : backend.path) }
-    Shortcut { sequence: "Ctrl+1"; enabled: pane.viewKeys; onActivated: pane.viewMode = "columns" }
-    Shortcut { sequence: "Ctrl+2"; enabled: pane.viewKeys; onActivated: pane.viewMode = "list" }
-    Shortcut { sequence: "Ctrl+3"; enabled: pane.viewKeys; onActivated: pane.viewMode = "grid" }
+    Shortcut { sequence: "Ctrl+P"; enabled: pane.viewKeys && pane.localEffects && !pane.inView; onActivated: pane.togglePin(pane.current.isDir ? pane.current.path : backend.path) }
+    Shortcut { sequence: "Ctrl+1"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.viewMode = "columns" }
+    Shortcut { sequence: "Ctrl+2"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.viewMode = "list" }
+    Shortcut { sequence: "Ctrl+3"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.viewMode = "grid" }
     Shortcut { sequences: [StandardKey.ZoomIn, "Ctrl+="]; enabled: pane.viewKeys; onActivated: pane.zoomBy(1) }
     Shortcut { sequences: [StandardKey.ZoomOut]; enabled: pane.viewKeys; onActivated: pane.zoomBy(-1) }
     Shortcut { sequence: "Ctrl+0"; enabled: pane.viewKeys; onActivated: pane.zoom = 1 }
-    Shortcut { sequences: ["Return", "Enter"]; enabled: pane.keys; onActivated: if (pane.current.path) backend.open(pane.current.path) }
+    Shortcut { sequences: ["Return", "Enter"]; enabled: pane.keys; onActivated: pane.openEntry(pane.current) }
     Shortcut { sequences: ["Backspace", "Alt+Up"]; enabled: pane.keys; onActivated: backend.goUp() }
     Shortcut { sequences: ["Alt+Left", "Back"]; enabled: pane.viewKeys; onActivated: backend.back() }
     Shortcut { sequences: ["Alt+Right", "Forward"]; enabled: pane.viewKeys; onActivated: backend.forward() }
@@ -282,12 +392,12 @@ FocusScope {
     Shortcut { sequence: "Ctrl+S"; enabled: pane.viewKeys; onActivated: pane.stepSort(1) }
     Shortcut { sequence: "Ctrl+Shift+S"; enabled: pane.viewKeys; onActivated: pane.stepSort(-1) }
     Shortcut { sequence: "Ctrl+Alt+S"; enabled: pane.viewKeys; onActivated: pane.toggleFoldersFirst() }
-    Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { backend.folder.reload(); places.refresh(); plugins.refresh() } }
+    Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { backend.folder.refresh(); places.refresh(); plugins.refresh() } }
     // A letter or a digit typed over the files narrows the folder to the
     // items whose names have what's typed (see PathBar.narrowBy). Whatever
     // the view leaves (it takes the arrows and paging) comes up to here.
     Keys.onPressed: (event) => {
-        if (!pane.keys || (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)))
+        if (!pane.keys || !pane.localEffects || (event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)))
             return
         if (backend.folder.startsNarrowing(event.text)) {
             pathBar.narrowBy(event.text)
@@ -300,6 +410,7 @@ FocusScope {
     Connections {
         target: places
         function onReleasing(root) {
+            backend.folder.invalidateFolderSizes(root)
             if (backend.path !== root && !backend.path.startsWith(root + "/"))
                 return
             if (backend.previewing)
@@ -323,7 +434,7 @@ FocusScope {
         // Followed now, not later as a re-read is: the preview waits for the
         // new item before its next arrow.
         function onStepRequested(direction) { if (view.item) { view.item.stepRow(direction); pane.follow() } }
-        function onActivateRequested() { if (pane.host) { pane.host.raise(); pane.host.requestActivate() } }
+        function onActivateRequested() { pane.activateOwner() }
     }
 
     Connections {
@@ -335,9 +446,9 @@ FocusScope {
         // on its row while a new file pushes its item down: loaded then puts
         // it back on the item.
         function onCurrentIndexChanged() {
-            if (backend.navigating)
+            if (backend.navigating || (view.item && view.item.sizeReordering))
                 return
-            const path = backend.folder.get(view.item.currentIndex).path
+            const path = pane.itemKey(backend.folder.get(view.item.currentIndex))
             if (path) {
                 pane.lastPath = path
                 pane.cursorLetGo = false
@@ -360,11 +471,17 @@ FocusScope {
         target: fileOps
         // A pinned folder's pin, or a folder hidden from Home, follows it
         // through a rename, and through undoing and redoing one.
-        function onRenamed(from, to) { places.renamed(from, to) }
+        function onRenamed(from, to) { backend.folder.invalidateFolderSizes(from); backend.folder.invalidateFolderSizes(to); places.renamed(from, to) }
         function onDone(folder, name) {
+            if (name)
+                backend.folder.invalidateFolderSizes(folder === "/" ? "/" + name : folder + "/" + name)
+            else
+                backend.folder.invalidateFolderSizes(folder, false)
             // Done inside a folder opened in place (the list's tree): its
             // item is found by its whole path, now or once the folder's
             // been read again.
+            if (!pane.localEffects)
+                return
             if (folder !== backend.path) {
                 if (!backend.folder.expandable || !folder.startsWith(backend.path + "/"))
                     return
@@ -391,7 +508,7 @@ FocusScope {
         // what's asked for does: an extraction's problems stay said while
         // it goes on to place what it did unpack.
         function onAsked() { backend.dismissMessage() }
-        function onActivateRequested() { if (pane.host) { pane.host.raise(); pane.host.requestActivate() } }
+        function onActivateRequested() { pane.activateOwner() }
         // Work done (a folder of home's trashed, say) shows in the sidebar
         // at once, not at its next look in 15 seconds.
         // And the folders shown are counted again: what was put in one
@@ -408,11 +525,11 @@ FocusScope {
         // Narrowed, the cursor goes to the first match, for Enter to open it;
         // no longer narrowed, it stays on the item it was on.
         function onNarrowChanged() {
-            if (!view.item || backend.folder.path !== pane.loadedPath || backend.folder.query.length > 0)
+            if (!view.item || backend.folder.locationKey() !== pane.loadedPath || backend.folder.query.length > 0)
                 return
             pane.cursorLetGo = false
             view.item.select(backend.folder.narrow.length > 0 ? -1 : backend.folder.indexOfPath(pane.lastPath), false)
-            const path = backend.folder.get(view.item.currentIndex).path
+            const path = pane.itemKey(backend.folder.get(view.item.currentIndex))
             if (path)
                 pane.lastPath = path
         }
@@ -428,12 +545,12 @@ FocusScope {
             const leftBehind = backend.leftBehind()
             const leaveUnselected = backend.leaveUnselected()
             const pending = backend.takeSelection()
-            const same = backend.folder.path === pane.loadedPath
+            const same = backend.folder.locationKey() === pane.loadedPath
             // A new search starts on its first result; ending one keeps the
             // cursor on what it found.
             const newSearch = backend.folder.query.length > 0
                             && backend.folder.query !== pane.loadedQuery
-            pane.loadedPath = backend.folder.path
+            pane.loadedPath = backend.folder.locationKey()
             pane.loadedQuery = backend.folder.query
             const row = backend.folder.indexOfPath(pane.lastPath)
             // A file chooser answering with the folder shown (saving, or
@@ -451,7 +568,7 @@ FocusScope {
                 backend.folder.selectOnly(-1)
                 view.item.letGo()
             } else if (pending)
-                view.item.select(backend.folder.indexOf(pending), false)
+                view.item.select(backend.archiveLocation ? backend.folder.indexOfPath(pending) : backend.folder.indexOf(pending), false)
             else if (!same || newSearch)
                 view.item.select(-1, false)
             else if (answersHere && pane.lastPath.length > 0 && row < 0 && backend.folder.selectedCount === 0) {
@@ -462,7 +579,7 @@ FocusScope {
             // Remembered here too: put on the row it was already on, the
             // cursor doesn't signal a move, and an item from the folder
             // before would stay remembered.
-            pane.lastPath = backend.folder.get(view.item.currentIndex).path || ""
+            pane.lastPath = pane.itemKey(backend.folder.get(view.item.currentIndex))
         }
     }
 
@@ -476,6 +593,7 @@ FocusScope {
     }
     Connections {
         target: fileMenuLoader.item
+        function onOpenTabRequested(path) { if (pane.host && pane.host.openTabFor) pane.host.openTabFor(pane, path) }
         function onRenameRequested(target) { pane.openRename(target) }
         function onNewFolderRequested(folder) { pane.openNewFolder(folder) }
         function onDeleteRequested(paths) { pane.confirmDelete(paths) }
@@ -766,22 +884,25 @@ FocusScope {
             enabled: !pane.asking
             Layout.fillWidth: true
             Layout.fillHeight: true
-            Layout.leftMargin: pane.viewMode === "grid" ? 24 : pane.viewMode === "list" ? 20 : 0
-            Layout.rightMargin: pane.viewMode === "columns" ? 0 : 24
-            source: pane.viewMode === "list" ? "FolderList.qml"
-                  : pane.viewMode === "columns" ? "FolderColumns.qml"
+            Layout.leftMargin: pane.displayedViewMode === "grid" ? 24 : pane.displayedViewMode === "list" ? 20 : 0
+            Layout.rightMargin: pane.displayedViewMode === "columns" ? 0 : 24
+            source: pane.displayedViewMode === "list" ? "FolderList.qml"
+                  : pane.displayedViewMode === "columns" ? "FolderColumns.qml"
                   : "FolderGrid.qml"
             // A new view picks up the selection the old one had.
             onLoaded: {
-                if (pane.viewMode === "columns")
+                if (pane.displayedViewMode === "columns")
                     item.detailsPane = pane
+                if (pane.displayedViewMode === "list")
+                    item.sizeDemandEnabled = Qt.binding(() => pane.tabShown && !chooser && pane.localEffects)
                 item.zoom = Qt.binding(() => pane.zoom)
                 if (pane.cursorLetGo)
                     item.letGo()
                 else
                     item.select(backend.folder.indexOfPath(pane.lastPath), true)
-                if (!pane.modalOpen && !(pane.host && pane.host.chooserTyping))
-                    item.focusView()
+                if (pane.tabShown && (!pane.host || !pane.host.paneFocused || pane.active)
+                    && !pane.modalOpen && !(pane.host && pane.host.chooserTyping))
+                    pane.focusView()
             }
 
             // Files dropped on empty space land in this folder. The columns
@@ -789,9 +910,55 @@ FocusScope {
             FolderDrop {
                 anchors.fill: parent
                 z: -1
-                enabled: pane.viewMode !== "columns"
+                enabled: pane.localEffects && pane.displayedViewMode !== "columns"
                 folder: backend.path
                 items: view.item
+            }
+
+            DropArea {
+                id: zipDrop
+                objectName: "zipDrop"
+                anchors.fill: parent
+                z: -1
+                enabled: !pane.localEffects && !chooser && !pane.asking
+                keys: ["text/uri-list"]
+
+                function targetAt(x, y) {
+                    if (!view.item || !view.item.contentItem || typeof view.item.itemAt !== "function")
+                        return ""
+                    const point = zipDrop.mapToItem(view.item.contentItem, x, y)
+                    const item = view.item.itemAt(point.x, point.y)
+                    return item && item.isDir && item.archiveId ? item.archiveId : ""
+                }
+                function accepts(drag) {
+                    return drag.hasUrls && (drag.supportedActions & Qt.CopyAction)
+                        && backend.canDropIntoZip(drag.urls, targetAt(drag.x, drag.y))
+                }
+                onEntered: (drag) => { drag.accepted = accepts(drag) }
+                onPositionChanged: (drag) => { drag.accepted = accepts(drag) }
+                onDropped: (drop) => {
+                    if (accepts(drop) && backend.dropIntoZip(drop.urls, targetAt(drop.x, drop.y)))
+                        drop.accept(Qt.CopyAction)
+                    else
+                        drop.accepted = false
+                }
+
+                Rectangle {
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    visible: zipDrop.containsDrag
+                    color: Qt.alpha(theme.accent, 0.05)
+                    border.width: 2
+                    border.color: theme.accent
+                    radius: Math.min(6, theme.radius)
+                }
+            }
+
+            Spinner {
+                anchors.horizontalCenter: parent.horizontalCenter
+                anchors.top: parent.top
+                anchors.topMargin: 8
+                visible: backend.archiveLoading
             }
 
             // Empty-folder / search-empty notice for list and grid (columns show
@@ -805,7 +972,7 @@ FocusScope {
                 clip: true
                 // A search says it's looking until it finds something, or is done.
                 readonly property bool searching: backend.folder.loading && backend.folder.query.length > 0
-                visible: pane.viewMode !== "columns" && backend.folder.count === 0
+                visible: pane.displayedViewMode !== "columns" && backend.folder.count === 0
                       && (!backend.folder.loading || searching) && backend.folder.error.length === 0
                 text: searching ? qsTr("Searching…")
                     : backend.folder.query || backend.folder.narrow
@@ -915,6 +1082,33 @@ FocusScope {
                 }
             }
         }
+        Item {
+            Layout.fillWidth: true
+            implicitHeight: Math.round(28 * theme.textScale)
+            visible: !chooser
+            readonly property var summary: backend.folder.selectionSummary
+
+            FolioText {
+                objectName: "selectionStatus"
+                anchors.fill: parent
+                leftPadding: 24
+                rightPadding: 24
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+                size: 12
+                color: theme.secondaryForeground
+                text: {
+                    const selection = parent.summary
+                    if (!selection || selection.count === 0)
+                        return ""
+                    const count = qsTr("%Ln items selected", "", selection.count)
+                    if (selection.bytes < 0)
+                        return count
+                    const size = Format.size(selection.bytes)
+                    return qsTr("%1 · %2").arg(count).arg(selection.complete ? size : qsTr("Known file sizes: %1").arg(size))
+                }
+            }
+        }
     }
 
     // Drawn over the window's top bar. It reaches back over the sidebar for
@@ -979,7 +1173,8 @@ FocusScope {
     // creating hidden dialog trees. Closing hands the keyboard back via onAskingChanged.
     Loader {
         anchors.fill: parent
-        active: backend.mounter.asking
+        id: mountPrompt
+        active: pane.tabShown && backend.mounter.asking
         visible: active
         source: "MountPrompt.qml"
     }
@@ -992,7 +1187,8 @@ FocusScope {
 
     Loader {
         anchors.fill: parent
-        active: !!fileOps.clash.name
+        id: clashPrompt
+        active: pane.tabShown && !!fileOps.clash.name
         visible: active
         source: "ClashDialog.qml"
     }

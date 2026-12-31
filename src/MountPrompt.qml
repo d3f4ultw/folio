@@ -31,14 +31,21 @@ FolioDialog {
     // goes to them and nothing is answered by a stray Enter.
     function reset() {
         password.text = ""
-        if (visible && question) {
-            forceActiveFocus()
-        } else if (visible) {
+        if (!visible)
+            return
+        if (!question) {
             user.text = mounter.user
             domain.text = mounter.domain
             rememberBox.checked = prompt.remember
-            password.forceActiveFocus()
         }
+        focusPrompt()
+    }
+
+    function focusPrompt() {
+        if (question)
+            forceActiveFocus()
+        else
+            password.forceActiveFocus()
     }
 
     onVisibleChanged: reset()

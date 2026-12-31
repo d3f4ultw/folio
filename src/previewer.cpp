@@ -262,7 +262,7 @@ void Previewer::show(const QString &path) {
 }
 
 void Previewer::relist() {
-    if (m_index < 0 || m_index >= m_entries.size())
+    if (m_archiveMember || m_index < 0 || m_index >= m_entries.size())
         return;
     const quint64 generation = ++m_generation;
     *m_listing = generation;
@@ -336,6 +336,8 @@ QVariantMap Previewer::item() const {
 }
 
 QString Previewer::url() const {
+    if (m_archiveMember)
+        return m_archiveUrl;
     if (m_index < 0 || m_index >= m_entries.size())
         return {};
     return QUrl::fromLocalFile(m_entries.at(m_index).path).toString();
@@ -412,7 +414,7 @@ void Previewer::report(const QString &line) {
 }
 
 void Previewer::open() {
-    if (m_index < 0 || m_index >= m_entries.size() || isInvalidLink(m_entries.at(m_index)))
+    if (m_archiveMember || m_index < 0 || m_index >= m_entries.size() || isInvalidLink(m_entries.at(m_index)))
         return;
     // The same lookup as opening from the folder: the type's default
     // app, or its parent type's.

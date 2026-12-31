@@ -1,7 +1,6 @@
 #include "places.h"
 #include "disks.h"
 #include "fileops.h"
-#include "foldermodel.h"
 
 #include <QCollator>
 #include <QDir>
@@ -215,8 +214,7 @@ void Places::refreshPlaces() {
 
     // Views: lists that aren't a folder of their own. The sidebar names
     // them, so a language switch renames them at once.
-    m_views = {QVariantMap{{"path", FolderModel::recentPath()}, {"icon", "recent"}},
-               QVariantMap{{"path", QDir::cleanPath(FileOps::homeTrash() + "/files")}, {"icon", "trash"}}};
+    m_views = {QVariantMap{{"path", QDir::cleanPath(FileOps::homeTrash() + "/files")}, {"icon", "trash"}}};
 }
 
 QString Places::configPath() const {
@@ -555,13 +553,21 @@ bool Places::movePin(const QString &path, const QString &destination) {
 
 QVariantList Places::physicalDrives(const QList<Mount> &mounts) {
     QVariantList drives;
+    for (const Mount &m : mounts) {
+        if (m.system) {
+            drives << QVariantMap{{"name", tr("System")}, {"path", QStringLiteral("/")},
+                                  {"icon", "drive"}, {"system", true}, {"free", m.free},
+                                  {"release", QString()}, {"identity", QString()}};
+            break;
+        }
+    }
     QStringList seenDevices;
     auto hasDevice = [&](const QString &device) {
         return std::any_of(seenDevices.begin(), seenDevices.end(),
                            [&](const QString &d) { return sameDevice(d, device); });
     };
     for (const Mount &m : mounts) {
-        if (m.root.isEmpty())
+        if (m.system || m.root.isEmpty())
             continue;
         // Keep each mounted partition as a sidebar row. One UDisks drive
         // may have several mounted partitions; repeated mount points for
@@ -583,7 +589,7 @@ QVariantList Places::physicalDrives(const QList<Mount> &mounts) {
     // mount/unmount transitions.
     QSet<QString> seenVolumes;
     for (const Mount &m : mounts) {
-        if (!m.root.isEmpty() || m.filesystem.isEmpty() || !isBlockDevice(m.device)
+        if (m.system || !m.root.isEmpty() || m.filesystem.isEmpty() || !isBlockDevice(m.device)
             || hasDevice(m.device) || seenVolumes.contains(m.filesystem))
             continue;
         seenDevices << m.device;
@@ -745,7 +751,8 @@ QList<Places::Mount> Places::mountsForDisks(const QList<Disk> &disks, const QLis
 
 QList<Places::Mount> Places::readMounts() {
     const QList<Disk> disks = Disks::instance()->list();
-    const QString systemDevice = QString::fromUtf8(QStorageInfo::root().device());
+    const QStorageInfo systemStorage(QStringLiteral("/"));
+    const QString systemDevice = QString::fromUtf8(systemStorage.device());
 
     // Resolve stacked mounts from the full mount table first, so a covering
     // non-physical mount (tmpfs, network share) hides the block device beneath
@@ -774,7 +781,14 @@ QList<Places::Mount> Places::readMounts() {
         mount.free = v.isReadOnly() ? -1 : v.bytesAvailable();
         mounted << mount;
     }
-    return mountsForDisks(disks, mounted, systemDevice);
+    QList<Mount> result = mountsForDisks(disks, mounted, systemDevice);
+    Mount system;
+    system.root = QStringLiteral("/");
+    system.system = true;
+    if (systemStorage.isValid() && systemStorage.isReady())
+        system.free = systemStorage.bytesAvailable();
+    result.prepend(system);
+    return result;
 }
 
 void Places::refreshDevices() {

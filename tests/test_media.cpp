@@ -1,6 +1,7 @@
 #include "test_helpers.h"
 
 #include <QClipboard>
+#include <QBuffer>
 #include <QImage>
 #include <QFile>
 #include <QImageReader>
@@ -12,12 +13,16 @@
 #include <QPageSize>
 #include <QPainter>
 #include <QPdfWriter>
+#include <QRandomGenerator>
 #include <QSignalSpy>
 #include <QThread>
+#include <QtEndian>
 
 #include <sys/stat.h>
 
 #include "previewer.h"
+#include "zipcatalog.h"
+#include <zip.h>
 
 class MediaTests : public FolioTestBase {
     Q_OBJECT
@@ -47,6 +52,303 @@ class MediaTests : public FolioTestBase {
     }
 
 private slots:
+    void deflateZipVideoSeeksAcrossCheckpoints()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("deflate.zip");
+        QByteArray payload = QByteArray::fromHex("000000186674797069736f6d00000200");
+        QRandomGenerator random(7);
+        for (int i = 0; i < 256; ++i) {
+            QByteArray chunk(8192, Qt::Uninitialized);
+            for (char &byte : chunk)
+                byte = char(random.generate());
+            payload.append(chunk);
+            payload.append(chunk);
+        }
+        zip_t *archive = zip_open(QFile::encodeName(path).constData(), ZIP_CREATE | ZIP_TRUNCATE, nullptr);
+        QVERIFY(archive);
+        auto *source = zip_source_buffer(archive, payload.constData(), payload.size(), 0);
+        QVERIFY(source);
+        QCOMPARE(zip_file_add(archive, "video.mp4", source, ZIP_FL_ENC_UTF_8), 0);
+        QCOMPARE(zip_set_file_compression(archive, 0, ZIP_CM_DEFLATE, 0), 0);
+        QCOMPARE(zip_close(archive), 0);
+        const auto catalog = ZipCatalog::load(path, {});
+        QVERIFY2(catalog.catalog, qPrintable(catalog.error));
+        const auto active = std::make_shared<std::atomic<quint64>>(1);
+        QBuffer destination;
+        QVERIFY(destination.open(QIODevice::WriteOnly));
+        std::shared_ptr<QIODevice> stream;
+        QCOMPARE(ZipCatalog::readPreviewMember(path, catalog.catalog->fingerprint().token(), 0,
+                 "video.mp4", 64, destination, active, &stream), ZipCatalog::MemberRead::Ready);
+        QVERIFY(stream && stream->openMode().testFlag(QIODevice::Unbuffered));
+        QCOMPARE(stream->size(), payload.size());
+        QVERIFY(destination.data().isEmpty());
+        const qint64 boundary = 1024 * 1024;
+        for (qint64 position : {3 * boundary + 3, boundary - 37, 2 * boundary + 1, boundary, qint64(0)}) {
+            QVERIFY(stream->seek(position));
+            QByteArray window;
+            while (window.size() < 257) {
+                const QByteArray block = stream->read(257 - window.size());
+                QVERIFY(!block.isEmpty());
+                window += block;
+            }
+            QCOMPARE(window, payload.mid(position, 257));
+        }
+        QVERIFY(stream->seek(stream->size() - 64));
+        QByteArray tail;
+        while (tail.size() < 64) {
+            const QByteArray block = stream->read(64 - tail.size());
+            QVERIFY(!block.isEmpty());
+            tail += block;
+        }
+        QCOMPARE(tail, payload.right(64));
+        QVERIFY(stream->atEnd());
+        QVERIFY(!stream->seek(stream->size() + 1));
+        active->store(0);
+        QVERIFY(!stream->seek(0));
+
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QByteArray wrongCrc = file.readAll();
+        file.close();
+        const qsizetype central = wrongCrc.lastIndexOf(QByteArray::fromHex("504b0102"));
+        QVERIFY(central > 0 && central + 20 < wrongCrc.size());
+        // Change both ZIP headers. A valid catalog can still contain a payload with the wrong CRC
+        const quint32 crc = qFromLittleEndian<quint32>(wrongCrc.constData() + 14) ^ 1;
+        qToLittleEndian(crc, wrongCrc.data() + 14);
+        qToLittleEndian(crc, wrongCrc.data() + central + 16);
+        const QString invalid = dir.filePath("bad-crc.zip");
+        write(invalid, wrongCrc);
+        const auto bad = ZipCatalog::load(invalid, {});
+        QVERIFY2(bad.catalog, qPrintable(bad.error));
+        active->store(1);
+        stream.reset();
+        QCOMPARE(ZipCatalog::readPreviewMember(invalid, bad.catalog->fingerprint().token(), 0,
+                 "video.mp4", 64, destination, active, &stream), ZipCatalog::MemberRead::Ready);
+        QVERIFY(stream);
+        QVERIFY(stream->seek(stream->size() - 1));
+        char finalByte;
+        QCOMPARE(stream->read(&finalByte, 1), -1);
+    }
+
+    void zipImportCountsOnlySelectedSourceBytes()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString archivePath = dir.filePath("progress.zip");
+        const QByteArray kept(64 * 1024, 'k');
+        zip_t *archive = zip_open(QFile::encodeName(archivePath).constData(), ZIP_CREATE, nullptr);
+        QVERIFY(archive);
+        zip_source_t *source = zip_source_buffer(archive, kept.constData(), kept.size(), 0);
+        QVERIFY(source);
+        QVERIFY(zip_file_add(archive, "kept.txt", source, ZIP_FL_ENC_UTF_8) >= 0);
+        QCOMPARE(zip_close(archive), 0);
+
+        const QString first = dir.filePath("a.txt");
+        const QString second = dir.filePath("b.txt");
+        const QString empty = dir.filePath("empty.txt");
+        const QByteArray a(256 * 1024, 'a'), b(33 * 1024, 'b');
+        write(first, a);
+        write(second, b);
+        write(empty, {});
+        const auto original = ZipCatalog::load(archivePath, {});
+        QVERIFY2(original.catalog, qPrintable(original.error));
+        std::atomic_bool cancelled = false;
+        std::atomic<qint64> processed = 0, total = 0;
+        const auto result = original.catalog->edit({{first, second, empty}, {}, {}}, cancelled, processed, total);
+        QCOMPARE(result.error, ZipCatalog::EditError::None);
+        QVERIFY(result.catalog && result.catalog->matchesCurrentFile());
+        QCOMPARE(total.load(), qint64(a.size() + b.size()));
+        QCOMPARE(processed.load(), total.load());
+        QCOMPARE(result.catalog->nodes().size(), 5);
+        QCOMPARE(contents(first), a);
+        QCOMPARE(contents(second), b);
+    }
+
+    void storedZipVideoProvidesAnUnbufferedSeekableMember()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString file = dir.filePath("preview.zip");
+        QByteArray payload = QByteArray::fromHex("000000186674797069736f6d00000200");
+        payload.append(QByteArray(128 * 1024, 'x'));
+        payload.append("end!");
+        zip_t *archive = zip_open(QFile::encodeName(file).constData(), ZIP_CREATE | ZIP_TRUNCATE, nullptr);
+        QVERIFY(archive);
+        for (const char *name : {"stored.mp4", "compressed.mp4"}) {
+            zip_source_t *source = zip_source_buffer(archive, payload.constData(), payload.size(), 0);
+            QVERIFY(source);
+            QVERIFY(zip_file_add(archive, name, source, ZIP_FL_ENC_UTF_8) >= 0);
+        }
+        QCOMPARE(zip_set_file_compression(archive, 0, ZIP_CM_STORE, 0), 0);
+        QCOMPARE(zip_set_file_compression(archive, 1, ZIP_CM_DEFLATE, 0), 0);
+        QCOMPARE(zip_close(archive), 0);
+
+        const auto catalog = ZipCatalog::load(file, {});
+        QVERIFY2(catalog.catalog, qPrintable(catalog.error));
+        const QString identity = catalog.catalog->fingerprint().token();
+        const auto running = std::make_shared<std::atomic<quint64>>(1);
+        QBuffer destination;
+        QVERIFY(destination.open(QIODevice::WriteOnly));
+        std::shared_ptr<QIODevice> stream;
+        QCOMPARE(ZipCatalog::readPreviewMember(file, identity, 1, "compressed.mp4", 64, destination, running),
+                 ZipCatalog::MemberRead::TooLarge);
+        QVERIFY(!stream);
+        QCOMPARE(ZipCatalog::readPreviewMember(file, identity, 0, "stored.mp4", 64, destination, running, &stream),
+                 ZipCatalog::MemberRead::Ready);
+        QVERIFY(stream);
+        QVERIFY(destination.data().isEmpty());
+        stream.reset();
+
+        Previewer previewer;
+        previewer.startArchiveMember(file, identity, 0, "stored.mp4");
+        QTRY_COMPARE(previewer.viewer(), QStringLiteral("video"));
+        QVERIFY(previewer.url().isEmpty());
+        QIODevice *device = previewer.archiveVideoDevice();
+        QVERIFY(device && device->isReadable() && !device->isSequential());
+        QCOMPARE(device->thread(), previewer.thread());
+        QVERIFY(device->openMode().testFlag(QIODevice::Unbuffered));
+        QCOMPARE(device->size(), payload.size());
+        QCOMPARE(device->read(16), payload.left(16));
+        QVERIFY(device->seek(device->size() - 4));
+        QCOMPARE(device->read(4), QByteArray("end!"));
+        QVERIFY(device->atEnd());
+        QVERIFY(!device->seek(device->size() + 1));
+        QVERIFY(!device->seek(-1));
+        QVERIFY(device->seek(0));
+        QCOMPARE(device->read(16), payload.left(16));
+
+        Previewer compressed;
+        compressed.startArchiveMember(file, identity, 1, "compressed.mp4");
+        QTRY_COMPARE(compressed.viewer(), QStringLiteral("video"));
+        QVERIFY(compressed.archiveVideoDevice());
+        QVERIFY(compressed.url().isEmpty());
+
+        QVERIFY(QFile::rename(file, dir.filePath("retired.zip")));
+        QVERIFY(QFile::copy(dir.filePath("retired.zip"), file));
+        QVERIFY(!device->seek(0));
+        char byte;
+        QCOMPARE(device->read(&byte, 1), -1);
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files), QStringList({"preview.zip", "retired.zip"}));
+    }
+
+    void zipPreviewsUseOnlyTheValidatedMember()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const QString path = dir.filePath("preview.zip");
+        const QString textName = QString::fromUtf8(u8"folder/café\n<note>.txt");
+        const QByteArray text = "<img src=\"file:///should-not-open\">\nHello\n";
+        QImage picture(32, 16, QImage::Format_RGB32);
+        picture.fill(Qt::cyan);
+        QBuffer png;
+        QVERIFY(png.open(QIODevice::WriteOnly));
+        QVERIFY(picture.save(&png, "PNG"));
+        const QByteArray oversized(1024 * 1024 + 1, 'a');
+        QBuffer largePng;
+        {
+            QImage largePicture(4096, 2049, QImage::Format_RGB32);
+            largePicture.fill(Qt::black);
+            QVERIFY(largePng.open(QIODevice::WriteOnly));
+            QVERIFY(largePicture.save(&largePng, "PNG"));
+        }
+        const QByteArray disguised = "#EXTM3U\nfile:///should-not-open\n";
+        zip_t *archive = zip_open(QFile::encodeName(path).constData(), ZIP_CREATE | ZIP_TRUNCATE, nullptr);
+        QVERIFY(archive);
+        const QList<QPair<QString, QByteArray>> members{
+            {textName, text}, {"picture.png", png.data()}, {"oversized.txt", oversized},
+            {"large.png", largePng.data()}, {"playlist.mp4", disguised}, {"link.txt", text}, {"unsupported.pdf", text}};
+        for (const auto &[name, bytes] : members) {
+            auto *source = zip_source_buffer(archive, bytes.constData(), bytes.size(), 0);
+            QVERIFY(source);
+            QVERIFY(zip_file_add(archive, name.toUtf8().constData(), source, ZIP_FL_ENC_UTF_8) >= 0);
+        }
+        QCOMPARE(zip_set_file_compression(archive, 0, ZIP_CM_STORE, 0), 0);
+        QCOMPARE(zip_file_set_external_attributes(archive, 5, 0, ZIP_OPSYS_UNIX, (S_IFLNK | 0777) << 16), 0);
+        QCOMPARE(zip_close(archive), 0);
+
+        QFile zip(path);
+        QVERIFY(zip.open(QIODevice::ReadOnly));
+        const QByteArray original = zip.readAll();
+        zip.close();
+        const auto catalog = ZipCatalog::load(path, {});
+        QVERIFY2(catalog.catalog, qPrintable(catalog.error));
+        const QString fingerprint = catalog.catalog->fingerprint().token();
+        int launches = 0;
+        Previewer notes([&](const QString &) { ++launches; return QString(); });
+        notes.startArchiveMember(path, fingerprint, 0, textName);
+        QTRY_COMPARE(notes.viewer(), QStringLiteral("text"));
+        QCOMPARE(notes.text(), QString::fromUtf8(text));
+        QVERIFY(notes.item().value("path").toString().isEmpty());
+        QCOMPARE(notes.item().value("name").toString(), QString::fromUtf8(u8"café\\u000a<note>.txt"));
+        notes.open();
+        QCOMPARE(launches, 0);
+        {
+            Translator translator(dir.filePath("language"), dir.path());
+            Theme theme(dir.filePath("theme"));
+            QmlTestHost host(nullptr, false);
+            host.setContextProperty("translator", &translator);
+            host.setContextProperty("theme", &theme);
+            host.setContextProperty("previewer", &notes);
+            QVERIFY2(host.loadUrl(QUrl("qrc:/FolioUI/PreviewWindow.qml")), qPrintable(host.lastError));
+            auto *body = host.window->findChild<QQuickItem *>("previewText");
+            QVERIFY(body);
+            QCOMPARE(body->property("text").toString(), QString::fromUtf8(text));
+            QVERIFY(body->property("readOnly").toBool());
+            QVERIFY(!host.window->findChild<QQuickItem *>("openButton")->isVisible());
+        }
+
+        QString imagePath;
+        {
+            Previewer image;
+            image.startArchiveMember(path, fingerprint, 1, "picture.png");
+            QTRY_COMPARE(image.viewer(), QStringLiteral("image"));
+            imagePath = QUrl(image.url()).toLocalFile();
+            QVERIFY(imagePath.startsWith("/proc/self/fd/"));
+            QCOMPARE(QImage(imagePath).pixelColor(0, 0), QColor(Qt::cyan));
+        }
+        QVERIFY(!QFile::exists(imagePath));
+
+        struct Rejected { quint64 ordinal; QString name; QString message; };
+        const QList<Rejected> rejected{
+            {0, "wrong.txt", "Couldn't read this ZIP entry."},
+            {2, "oversized.txt", "This ZIP entry exceeds the 1 MiB preview limit."},
+            {3, "large.png", "This ZIP image is too large or unreadable."},
+            {4, "playlist.mp4", "This ZIP entry isn't an MP4 video."},
+            {5, "link.txt", "Couldn't read this ZIP entry."},
+            {6, "unsupported.pdf", "No preview is available for this type inside a ZIP."}};
+        for (const auto &[ordinal, name, message] : rejected) {
+            Previewer bad;
+            bad.startArchiveMember(path, fingerprint, ordinal, name);
+            QTRY_COMPARE(bad.archivePreviewMessage(), message);
+            QVERIFY(bad.viewer().isEmpty());
+            QVERIFY(bad.url().isEmpty());
+        }
+        QCOMPARE(QDir(dir.path()).entryList(QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot), QStringList{"preview.zip"});
+        QVERIFY(zip.open(QIODevice::ReadOnly));
+        QCOMPARE(zip.readAll(), original);
+        zip.close();
+        QByteArray damaged = original;
+        const qsizetype payload = damaged.indexOf(text);
+        QVERIFY(payload >= 0);
+        damaged[payload] = 'X';
+        const QString damagedPath = dir.filePath("damaged.zip");
+        write(damagedPath, damaged);
+        const auto damagedCatalog = ZipCatalog::load(damagedPath, {});
+        QVERIFY2(damagedCatalog.catalog, qPrintable(damagedCatalog.error));
+        Previewer corrupt;
+        corrupt.startArchiveMember(damagedPath, damagedCatalog.catalog->fingerprint().token(), 0, textName);
+        QTRY_COMPARE(corrupt.archivePreviewMessage(), QStringLiteral("Couldn't read this ZIP entry."));
+        QVERIFY(corrupt.text().isEmpty());
+        QVERIFY(QFile::rename(path, dir.filePath("old.zip")));
+        write(path, original);
+        Previewer stale;
+        stale.startArchiveMember(path, fingerprint, 0, textName);
+        QTRY_COMPARE(stale.archivePreviewMessage(), QStringLiteral("Couldn't read this ZIP entry."));
+        QVERIFY(stale.viewer().isEmpty());
+    }
+
     void thumbnailsFollowTheFreedesktopCache()
     {
         QTemporaryDir dir;
@@ -729,6 +1031,8 @@ private slots:
         host.setContextProperty("previewer", &previewer);
         QVERIFY2(host.loadUrl(QUrl("qrc:/FolioUI/PreviewWindow.qml")),
                  qPrintable(host.lastError + "\n" + host.warnings.join("\n")));
+        QVERIFY(host.window->flags().testFlag(Qt::FramelessWindowHint));
+        QCOMPARE(host.window->color(), theme.background());
         host.root->setProperty("helpVisible", true);
         QCoreApplication::processEvents();
         QVERIFY2(host.warnings.isEmpty(), qPrintable(host.warnings.join("\n")));
@@ -3417,7 +3721,7 @@ private slots:
         QVERIFY(!FolderModel::isInvalidLinkKind(QString()));
     }
 
-    // M8: PreviewPane primary button says "Extract" for archives (matching Backend::open),
+    // M8: PreviewPane primary button offers explicit extraction for archives,
     //     not "Open with <app>", while non-archives and trashed archives still name their app.
     void previewPaneArchiveButtonMatchesExtractAction()
     {
@@ -3467,6 +3771,7 @@ private slots:
                         function appsFor(path, mime) { return [] }
                         function canExtract(paths) { host.canExtractCalls++; return realFileOps.canExtract(paths) }
                         function inTrash(path) { host.inTrashCalls++; return realFileOps.inTrash(path) }
+                        function extract(paths) { realFileOps.extract(paths) }
                         function defaultAppName(mime) {
                             if (mime === "application/zip" || mime === "application/x-compressed-tar") return "Archive Manager"
                             if (mime === "application/gzip") return "Gzip Viewer"
@@ -3516,6 +3821,7 @@ private slots:
         QVERIFY(QMetaObject::invokeMethod(openButton, "clicked"));
         QTRY_VERIFY(QFileInfo::exists(dir.filePath("inside.txt")));
         QCOMPARE(contents(dir.filePath("inside.txt")), QByteArray("extracted payload"));
+        QVERIFY(!backend.archiveLocation());
 
         // 3. Exact parity with Backend::open() / FileOps::canExtract():
         //    - A FIFO named "fake.zip" is NOT a regular file -> keeps "Open with Archive Manager".

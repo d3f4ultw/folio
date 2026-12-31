@@ -94,6 +94,7 @@ public:
         bool canEject = false;
         bool canUnmount = false;
         qint64 free = -1;
+        bool system = false;
         QString identity;
         QString disk;
         QString filesystem;

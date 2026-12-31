@@ -125,11 +125,12 @@ Menu {
     // opened via Shift+F10, ignore the Shift key that opened the menu until
     // it is released and pressed again.
     property bool trackShift: false
+    property var operationContext: typeof fileOps !== "undefined" ? fileOps : null
     property bool shifted: false
     property bool waitingForShiftRelease: false
 
     function syncShift(ignoreInitial) {
-        const down = fileOps.shiftHeld()
+        const down = !!operationContext && operationContext.shiftHeld()
         waitingForShiftRelease = ignoreInitial === true && down
         shifted = !waitingForShiftRelease && down
     }
@@ -139,7 +140,7 @@ Menu {
         repeat: true
         running: menu.trackShift && menu.visible
         onTriggered: {
-            const down = fileOps.shiftHeld()
+            const down = !!operationContext && operationContext.shiftHeld()
             if (menu.waitingForShiftRelease) {
                 if (!down)
                     menu.waitingForShiftRelease = false

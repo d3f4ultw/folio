@@ -24,13 +24,16 @@ Item {
     required property int depth
     required property bool expanded
 
+    property string archiveId: ""
+    property string folderSizeState: ""
+    property var folderTotalBytes: 0
     property bool current: false
     // The keyboard's cursor on an item that isn't selected (moved there with
     // Ctrl+arrows, or taken out with Ctrl+Space): a thin frame shows where
     // Ctrl+Space would act.
     property bool cursor: false
     // Cut and not yet pasted: drawn in the colour of a disabled menu entry.
-    readonly property bool cut: fileOps.cutCount > 0 && fileOps.isCut(path)
+    readonly property bool cut: !!path && fileOps.cutCount > 0 && fileOps.isCut(path)
     // In a column to the left: the folder the next column is showing.
     property bool trail: false
     property bool detailed: false
@@ -50,9 +53,10 @@ Item {
     implicitHeight: Math.round(32 * zoom * theme.textScale)
 
     readonly property int metaWidth: Math.round(96 * theme.textScale)
+    readonly property int sizeCellWidth: folderSizeLabel ? Math.round(152 * theme.textScale) : metaWidth
     readonly property int leadingInset: row.tree ? 4 + row.depth * (Math.round(row.picture / 2) + 10) : 14
     readonly property int leadingWidth: leadingInset + (row.tree ? Math.round(18 * theme.textScale) + 4 : 0) + row.picture + 12
-    readonly property int minWidthForSize: leadingWidth + 120 + (12 + metaWidth) + 14
+    readonly property int minWidthForSize: leadingWidth + 120 + (12 + sizeCellWidth) + 14
     readonly property int minWidthForDate: minWidthForSize + (24 + metaWidth)
 
     // The name always gets room: in a narrow window the date goes first,
@@ -60,6 +64,19 @@ Item {
     // for it.)
     readonly property bool showDate: detailed && width >= Math.max(Math.round(480 * theme.textScale), minWidthForDate)
     readonly property bool showSize: detailed && width >= Math.max(Math.round(380 * theme.textScale), minWidthForSize)
+
+    readonly property string folderSizeLabel: {
+        translator.language
+        return folderSizeState === "known" ? Format.size(folderTotalBytes)
+            : folderSizeState === "partial" ? qsTr("%1 (partial)").arg(Format.size(folderTotalBytes))
+            : folderSizeState === "unavailable" ? qsTr("Size unavailable")
+            : folderSizeState === "pending" ? qsTr("Calculating…") : ""
+    }
+    readonly property string folderDetails: {
+        translator.language
+        return folderSizeLabel ? qsTr("%1 · %2").arg(folderSizeLabel).arg(Format.count(itemCount)) : Format.count(itemCount)
+    }
+    Accessible.name: isDir ? name + ", " + folderDetails : name
 
     readonly property string glyph: Format.itemGlyph(row)
 
@@ -71,7 +88,7 @@ Item {
     readonly property bool showCursor: row.cursor && InputMode.keyboard
     ItemDrop {
         id: folderDrop
-        folder: row.isDir ? row.path : ""
+        folder: row.isDir && !row.archiveId ? row.path : ""
         onOpened: row.activated()
     }
 
@@ -100,6 +117,7 @@ Item {
         // The folder's arrow: pointing on (with the reading direction)
         // while it's closed, down while it's open.
         Item {
+            id: treeArrow
             visible: row.tree
             Layout.rightMargin: -8
             implicitWidth: Math.round(18 * theme.textScale)
@@ -115,8 +133,6 @@ Item {
             HoverHandler { id: arrowHover; enabled: row.isDir }
             TapHandler {
                 enabled: row.isDir
-                // Before the row's own tap, which would select it instead.
-                grabPermissions: PointerHandler.CanTakeOverFromAnything
                 onTapped: row.toggled()
             }
         }
@@ -152,7 +168,7 @@ Item {
                 // A small picture of any file there's one of, as the tiles
                 // have; a text's opening lines would be unreadable this
                 // small, and folders and plugins' items keep their glyph.
-                source: row.isDir || row.kind === "item" || backend.readsAsText(row.kind, row.mime)
+                source: !row.path || row.isDir || row.kind === "item" || backend.readsAsText(row.kind, row.mime)
                         ? "" : Format.thumb(row.path, row.mime, 128, row.modified)
                 visible: status === Image.Ready
             }
@@ -185,17 +201,47 @@ Item {
         }
         // The size and date columns grow with the text, so the system's text
         // size doesn't push them into the name.
-        FolioText {
+        Item {
+            id: sizeCell
             visible: row.showSize
-            Layout.preferredWidth: row.metaWidth
-            horizontalAlignment: Text.AlignRight
-            text: {
-                translator.language // Re-read when the language (and so the default locale) changes.
-                return row.kind === "item" ? row.extension : row.isDir ? Format.count(row.itemCount) : Format.size(row.size)
+            Layout.preferredWidth: row.sizeCellWidth
+            implicitHeight: sizeLabel.implicitHeight
+            readonly property int gap: 3
+            readonly property bool hasCount: row.isDir && !!row.folderSizeLabel && countLabel.text.length > 0
+            FontMetrics {
+                id: metadataFont
+                font: sizeLabel.font
             }
-            color: theme.secondaryForeground
-            size: 12
-            elide: Text.ElideRight
+            FolioText {
+                id: sizeLabel
+                objectName: "rowSize"
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                width: parent.width - (countLabel.width > 0 ? countLabel.width + sizeCell.gap : 0)
+                horizontalAlignment: Text.AlignRight
+                text: {
+                    translator.language
+                    return row.kind === "item" ? row.extension : row.isDir
+                        ? (row.folderSizeLabel || Format.count(row.itemCount)) : row.size >= 0 ? Format.size(row.size) : ""
+                }
+                color: theme.secondaryForeground
+                size: 12
+                elide: Text.ElideRight
+            }
+            FolioText {
+                id: countLabel
+                objectName: "rowCount"
+                anchors.right: sizeLabel.left
+                anchors.rightMargin: sizeCell.gap
+                anchors.verticalCenter: parent.verticalCenter
+                visible: sizeCell.hasCount
+                width: visible ? Math.min(Math.ceil(metadataFont.advanceWidth(text)),
+                                          Math.max(0, parent.width - Math.ceil(metadataFont.advanceWidth(sizeLabel.text)) - sizeCell.gap)) : 0
+                elide: Text.ElideRight
+                text: { translator.language; return Format.count(row.itemCount) }
+                color: theme.secondaryForeground
+                size: 12
+            }
         }
         FolioText {
             visible: row.showDate
@@ -236,23 +282,43 @@ Item {
             dragPicture.capture(row)
     }
     readonly property point tapScenePosition: tap.point.scenePosition
-    TapHandler {
-        id: tap
-        onTapped: row.clicked(tap.point.modifiers)
-        onDoubleTapped: if (tap.point.modifiers === Qt.NoModifier) row.activated()
+    Item {
+        id: rowHitArea
+        anchors.fill: parent
+        // Keep arrow presses out of the row's tap sequence while allowing list flicks and drags
+        containmentMask: row.tree && row.isDir ? rowTapMask : null
+        QtObject {
+            id: rowTapMask
+            function contains(point: point): bool {
+                return point.x >= 0 && point.x < rowHitArea.width
+                    && point.y >= 0 && point.y < rowHitArea.height
+                    && !treeArrow.contains(treeArrow.mapFromItem(rowHitArea, point))
+            }
+        }
+        TapHandler {
+            id: tap
+            onTapped: row.clicked(tap.point.modifiers)
+            onDoubleTapped: if (tap.point.modifiers === Qt.NoModifier) row.activated()
+        }
     }
 
     // Like the tiles: dragged, a row is a file for the sidebar or another
     // app. The window carries the drag (see FileDrag).
     DragHandler {
         target: null
-        enabled: row.kind !== "item"
+        enabled: (!!row.path && row.kind !== "item") || (!!row.archiveId && !chooser)
         // Dragging a selected item takes the whole selection along. The list
         // is built as the drag starts, not again on every change of selection.
         // The pointer holds the picture by its icon and name, which are at
         // its right end when mirrored.
-        onActiveChanged: if (active && row.Window.window && row.Window.window.drags)
-            row.Window.window.drags.startItem(row.path, row.selected, row.dragImage,
-                Qt.point(LayoutMirroring.enabled ? row.width : 0, 0), backend.folder)
+        onActiveChanged: if (active && row.Window.window && row.Window.window.drags) {
+            const hotspot = Qt.point(LayoutMirroring.enabled ? row.width : 0, 0)
+            if (row.archiveId)
+                row.Window.window.drags.startZip(backend.zipDragToken(row.archiveId, row.selected),
+                    row.dragImage, hotspot, fileOps)
+            else
+                row.Window.window.drags.startItem(row.path, row.selected, row.dragImage,
+                    hotspot, backend.folder, fileOps)
+        }
     }
 }

@@ -29,10 +29,14 @@ Item {
         id: player
         source: previewer.url
         videoOutput: video
-        audioOutput: AudioOutput { }
+        audioOutput: AudioOutput { volume: volumeSlider.value / 100 }
         // Starts each file once it has loaded; play() before then is
         // ignored.
         autoPlay: true
+        Component.onCompleted: {
+            if (previewer.archiveVideoDevice)
+                setSourceDevice(previewer.archiveVideoDevice, "")
+        }
     }
 
     ColumnLayout {
@@ -141,6 +145,21 @@ Item {
                     text: { translator.language; return media.clock(player.duration) }
                     color: theme.secondaryForeground
                     size: 12
+                }
+                FolioText {
+                    text: qsTr("Volume")
+                    color: theme.secondaryForeground
+                    size: 12
+                }
+                Slider {
+                    id: volumeSlider
+                    Layout.preferredWidth: Math.min(104, controlsRow.width * 0.18)
+                    from: 0
+                    to: 100
+                    value: 100
+                    stepSize: 1
+                    focusPolicy: Qt.NoFocus
+                    Accessible.name: qsTr("Volume")
                 }
             }
         }

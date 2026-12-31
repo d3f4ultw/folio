@@ -32,6 +32,7 @@ pkg_check_modules(GIO REQUIRED IMPORTED_TARGET gio-2.0 gio-unix-2.0)
 pkg_check_modules(FONTCONFIG REQUIRED IMPORTED_TARGET fontconfig)
 pkg_check_modules(WAYLAND_CLIENT IMPORTED_TARGET wayland-client)
 find_package(ZLIB REQUIRED)
+find_package(libzip 1.12.1 EXACT CONFIG REQUIRED)
 
 # Everything but main.cpp, shared by the app and the tests, so a new source
 # file in src/ needs no line here.
@@ -41,7 +42,7 @@ add_library(folio_core STATIC ${folio_sources})
 target_include_directories(folio_core PUBLIC src)
 target_link_libraries(folio_core PUBLIC
   Qt6::Core Qt6::Gui Qt6::Network Qt6::Qml Qt6::Quick Qt6::QuickControls2 Qt6::DBus Qt6::Concurrent
-  PkgConfig::GIO PkgConfig::FONTCONFIG ZLIB::ZLIB)
+  PkgConfig::GIO PkgConfig::FONTCONFIG ZLIB::ZLIB libzip::zip)
 if(WAYLAND_CLIENT_FOUND AND TARGET Qt6::GuiPrivate)
   target_link_libraries(folio_core PUBLIC Qt6::GuiPrivate PkgConfig::WAYLAND_CLIENT)
   target_compile_definitions(folio_core PRIVATE FOLIO_WAYLAND_FOREIGN=1)

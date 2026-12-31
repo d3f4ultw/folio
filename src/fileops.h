@@ -1,5 +1,7 @@
 #pragma once
 
+#include "zipcatalog.h"
+
 #include <QDateTime>
 #include <QEventLoopLocker>
 #include <QObject>
@@ -43,6 +45,7 @@ public:
     ~FileOps() override;
 
     QString busy() const { return m_busy; }
+    bool needsPane() const { return m_unpacking || m_pending.has_value(); }
     int queued() const { return int(m_queue.size()); }
     QStringList queue() const;
     QString dropHint() const { return m_dropHint; }
@@ -114,6 +117,15 @@ public:
     Q_INVOKABLE void cut(const QStringList &paths);
     Q_INVOKABLE void yank(const QStringList &paths);
     Q_INVOKABLE void paste(const QString &folder);
+    void copyZip(ZipCatalog::CopySelection selection);
+    QStringList zipImportClipboardPaths() const;
+    bool editZip(std::shared_ptr<const ZipCatalog> catalog, ZipCatalog::Edit edit,
+                 std::function<void(const std::shared_ptr<const ZipCatalog> &)> updated);
+    QString startZipDrag(ZipCatalog::CopySelection selection);
+    Q_INVOKABLE bool canDropZip(const QString &token, const QString &folder) const;
+    Q_INVOKABLE bool dropZip(const QString &token, const QString &folder);
+    Q_INVOKABLE void hoverZipDrop(const QString &token, const QString &folder);
+    Q_INVOKABLE void endZipDrag(const QString &token);
     // Files dropped on a folder: moved when they're on the same drive,
     // copied from another drive, or as Ctrl (copy) and Shift (move) say.
     // Returns Qt::MoveAction when every file moved, Qt::CopyAction when
@@ -402,6 +414,7 @@ private:
     // false when queued (or empty).
     bool transferOrQueue(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard);
     bool canStartTransfer(const QStringList &paths, const QString &folder) const;
+    bool copyZipTo(ZipCatalog::CopySelection selection, const QString &folder);
     // Keeps the event loop alive while queued work waits, even if the last window closes.
     void syncQueueLock();
     // Wakes every pane whose queue may now be free to start.
@@ -446,6 +459,7 @@ private:
     // The drag held over a folder, for dropHint.
     QList<QUrl> m_hoverUrls;
     QString m_hoverFolder;
+    bool m_hoverZip = false;
     // What the drop would do with no key held, worked out once per folder.
     DropAction m_hoverUnkeyed = Copies;
     QString m_dropHint;
@@ -470,4 +484,5 @@ private:
         QStringList activePaths;
     };
     std::optional<Pending> m_pending;
+    bool m_unpacking = false;
 };

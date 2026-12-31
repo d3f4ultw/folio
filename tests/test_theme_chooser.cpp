@@ -794,7 +794,10 @@ private slots:
         };
         const auto uri = [&](const QString &name) { return QUrl::fromLocalFile(home.filePath(name)).toString(); };
         // The window's own pane, as its QML sees it.
-        const auto paneOf = [](QQuickWindow *window) { return qmlContext(window)->contextProperty("backend").value<Backend *>(); };
+        const auto paneOf = [](QQuickWindow *window) {
+            auto *pane = window->property("leftPane").value<QObject *>();
+            return pane ? pane->property("paneBackend").value<Backend *>() : nullptr;
+        };
         // What the pane lists, by name.
         const auto listed = [](QQuickWindow *window) {
             QStringList names;
@@ -1840,7 +1843,7 @@ private slots:
             closeAndFlush(window);
         }
 
-        // 2) Normal window with split pane: Ctrl+W, Ctrl+1/2/3, zoom,
+        // 2) Normal window with split pane: Ctrl+Shift+W, Ctrl+1/2/3, zoom,
         //    Alt+Left/Home, thumb BackButton, and view.onLoaded focus must
         //    all respect modal dialogs and HelpOverlay.
         {
@@ -1850,8 +1853,8 @@ private slots:
             QTRY_VERIFY(leftBackend->folder()->count() > 0);
             QQuickWindow *window = nullptr;
             for (QWindow *each : QGuiApplication::topLevelWindows()) {
-                if (!before.contains(each) && qmlContext(each)
-                    && qmlContext(each)->contextProperty("backend").value<Backend *>() == leftBackend) {
+                if (!before.contains(each) && each->property("leftPane").value<QObject *>()
+                    && each->property("leftPane").value<QObject *>()->property("paneBackend").value<Backend *>() == leftBackend) {
                     window = qobject_cast<QQuickWindow *>(each);
                     break;
                 }
@@ -1892,8 +1895,15 @@ private slots:
             const QString otherMode = modeBefore == "list" ? "grid" : "list";
             const Qt::Key otherModeKey = otherMode == "list" ? Qt::Key_2 : Qt::Key_3;
 
-            // Ctrl+W, view switch, zoom, navigation, and thumb BackButton must NOT fire while RenameDialog is open.
+            // Both tab close and split close stay gated while the dialog is open
+            QPointer<QQuickWindow> guardedWindow(window);
             QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+            QCoreApplication::processEvents();
+            QVERIFY(guardedWindow && guardedWindow->isVisible());
+            QCOMPARE(window->property("navigation").toMap().value("tabs").toList().size(), 1);
+
+            // Ctrl+Shift+W, view switch, zoom, navigation, and thumb BackButton must NOT fire while RenameDialog is open.
+            QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
             QTest::keyClick(window, otherModeKey, Qt::ControlModifier);
             QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
             QTest::keyClick(window, Qt::Key_Left, Qt::AltModifier);
@@ -1901,7 +1911,7 @@ private slots:
             QTest::mouseClick(window, Qt::BackButton, Qt::NoModifier,
                               rightPane->mapToScene(QPointF(rightPane->width() / 2, rightPane->height() / 2)).toPoint());
             QCoreApplication::processEvents();
-            QVERIFY2(window->property("split").toBool(), "Ctrl+W closed split pane while RenameDialog was open");
+            QVERIFY2(window->property("split").toBool(), "Ctrl+Shift+W closed split pane while RenameDialog was open");
             QVERIFY(rightPane->property("asking").toBool());
             QCOMPARE(rightPane->property("viewMode").toString(), modeBefore);
             QCOMPARE(rightPane->property("zoom").toReal(), 1.0);
@@ -1920,10 +1930,14 @@ private slots:
             QTRY_VERIFY(!rightPane->property("asking").toBool());
             QVERIFY(!QFileInfo::exists(home.filePath("sub/Untitled Folder")));
 
-            // HelpOverlay must also gate Ctrl+W, Ctrl+1/2/3, zoom, Alt+Left/Home, and BackButton.
+            // HelpOverlay must also gate Ctrl+Shift+W, Ctrl+1/2/3, zoom, Alt+Left/Home, and BackButton.
             window->setProperty("helpVisible", true);
             QTRY_VERIFY(window->property("helpVisible").toBool());
             QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+            QCoreApplication::processEvents();
+            QVERIFY(guardedWindow && guardedWindow->isVisible());
+            QCOMPARE(window->property("navigation").toMap().value("tabs").toList().size(), 1);
+            QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
             QTest::keyClick(window, otherModeKey, Qt::ControlModifier);
             QTest::keyClick(window, Qt::Key_Equal, Qt::ControlModifier);
             QTest::keyClick(window, Qt::Key_Left, Qt::AltModifier);
@@ -1939,10 +1953,10 @@ private slots:
             QTest::keyClick(window, Qt::Key_Escape);
             QTRY_VERIFY(!window->property("helpVisible").toBool());
 
-            // With no modal active, Ctrl+W closes the split pane — even from the path bar.
+            // With no modal active, Ctrl+Shift+W closes the split pane — even from the path bar.
             QTest::keyClick(window, Qt::Key_L, Qt::ControlModifier);
             QTRY_VERIFY(rightPane->property("editingPath").toBool());
-            QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier);
+            QTest::keyClick(window, Qt::Key_W, Qt::ControlModifier | Qt::ShiftModifier);
             QTRY_VERIFY(!window->property("split").toBool());
 
             closeAndFlush(window);
@@ -2345,6 +2359,21 @@ private slots:
         QCOMPARE(::rename(QFile::encodeName(tmp).constData(), QFile::encodeName(shellPath).constData()), 0);
         QTRY_COMPARE_WITH_TIMEOUT(theme.textScale(), 1.5, 2000);
         QCoreApplication::processEvents();
+
+        fileRow->setProperty("depth", 0);
+        fileRow->setProperty("isDir", true);
+        fileRow->setProperty("folderSizeState", QStringLiteral("known"));
+        fileRow->setProperty("folderTotalBytes", 27200000000.0);
+        fileRow->setProperty("itemCount", 4096);
+        verifyFileRowFits(570, true, false);
+        auto *sizeLabel = fileRow->findChild<QQuickItem *>("rowSize");
+        auto *countLabel = fileRow->findChild<QQuickItem *>("rowCount");
+        QVERIFY(sizeLabel && sizeLabel->isVisible() && countLabel && countLabel->isVisible());
+        QCOMPARE(sizeLabel->property("text").toString(), QStringLiteral("27.2 GB"));
+        QTRY_VERIFY(sizeLabel->width() >= sizeLabel->implicitWidth());
+        QTRY_VERIFY(countLabel->width() >= countLabel->implicitWidth());
+        fileRow->setProperty("itemCount", 2000000000);
+        QTRY_VERIFY(sizeLabel->width() >= sizeLabel->implicitWidth());
 
         // ChooserBar expands to match the top bar and holds its field and buttons without clipping.
         QVERIFY2(chooserBar->property("barHeight").toInt() >= 90,
