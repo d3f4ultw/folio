@@ -1,4 +1,5 @@
 #include "test_helpers.h"
+#include <array>
 
 #include <QDragLeaveEvent>
 #include <QWindow>
@@ -14,11 +15,15 @@
 #include <QtConcurrent>
 
 #include <algorithm>
+#include <poll.h>
 #include <random>
+#include <sys/inotify.h>
 #include <sys/stat.h>
 #include <thread>
 
 #include "filemanager1.h"
+#include "zipcatalog.h"
+#include <zip.h>
 
 // Runs the event loop as Folio's runs once its last window has closed: it
 // ends as soon as nothing holds the application, or fails after ten seconds.
@@ -36,6 +41,569 @@ class FileOpsTests : public FolioTestBase {
     Q_OBJECT
 
 private slots:
+    void zipCatalogValidatesTreeAndSourceIdentity()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto create = [&](const QString &path, const QStringList &names) {
+            int error = 0;
+            zip_t *archive = zip_open(QFile::encodeName(path).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+            if (!archive) return false;
+            for (const QString &name : names) {
+                zip_source_t *source = zip_source_buffer(archive, "", 0, 0);
+                if (!source || zip_file_add(archive, name.toUtf8().constData(), source, ZIP_FL_ENC_UTF_8) < 0) {
+                    if (source) zip_source_free(source);
+                    zip_discard(archive);
+                    return false;
+                }
+            }
+            return zip_close(archive) == 0;
+        };
+        const QString path = dir.filePath("valid.zip");
+        QVERIFY(create(path, {"implicit/sub/leaf"}));
+        QFile input(path);
+        QVERIFY(input.open(QIODevice::ReadOnly));
+        const QByteArray original = input.readAll();
+        input.close();
+        const auto result = ZipCatalog::load(path, {});
+        QVERIFY2(result.catalog, qPrintable(result.error));
+        const auto &nodes = result.catalog->nodes();
+        QCOMPARE(nodes.size(), 4);
+        QVERIFY(nodes[1].directory && nodes[1].inferred && !nodes[1].ordinal);
+        QVERIFY(nodes[2].directory && nodes[2].inferred && !nodes[2].ordinal);
+        QCOMPARE(nodes[3].path, QStringLiteral("implicit/sub/leaf"));
+        QVERIFY(nodes[3].ordinal && *nodes[3].ordinal == 0);
+        QVERIFY(result.catalog->matchesCurrentFile());
+        QVERIFY(input.open(QIODevice::ReadOnly));
+        QCOMPARE(input.readAll(), original);
+        input.close();
+        QVERIFY(QFile::rename(path, dir.filePath("old.zip")));
+        QVERIFY(create(path, {"other"}));
+        QVERIFY(!result.catalog->matchesCurrentFile());
+
+        const QString conflict = dir.filePath("conflict.zip");
+        QVERIFY(create(conflict, {"parent", "parent/child"}));
+        QVERIFY(!ZipCatalog::load(conflict, {}).catalog);
+        const QString traversal = dir.filePath("traversal.zip");
+        QVERIFY(create(traversal, {"../outside"}));
+        QVERIFY(!ZipCatalog::load(traversal, {}).catalog);
+        const QByteArray linkPath = QFile::encodeName(dir.filePath("link.zip"));
+        QCOMPARE(::symlink(QFile::encodeName(path).constData(), linkPath.constData()), 0);
+        QVERIFY(!ZipCatalog::load(QString::fromLocal8Bit(linkPath), {}).catalog);
+        const QByteArray fifoPath = QFile::encodeName(dir.filePath("fifo.zip"));
+        QCOMPARE(::mkfifo(fifoPath.constData(), 0600), 0);
+        QVERIFY(!ZipCatalog::load(QString::fromLocal8Bit(fifoPath), {}).catalog);
+        auto token = std::make_shared<std::atomic_bool>(true);
+        QVERIFY(ZipCatalog::load(path, token).cancelled);
+    }
+
+    void zipCatalogRejectsCollisionsAndOversizedNames()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto create = [&](const QString &path, const QList<QPair<QByteArray, zip_flags_t>> &names) {
+            int error = 0;
+            zip_t *archive = zip_open(QFile::encodeName(path).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+            if (!archive) return false;
+            for (const auto &name : names) {
+                zip_source_t *source = zip_source_buffer(archive, "", 0, 0);
+                if (!source || zip_file_add(archive, name.first.constData(), source, name.second) < 0) {
+                    if (source) zip_source_free(source);
+                    zip_discard(archive);
+                    return false;
+                }
+            }
+            return zip_close(archive) == 0;
+        };
+        const QString separators = dir.filePath("separators.zip");
+        QVERIFY(create(separators, {{"a\\b", ZIP_FL_ENC_UTF_8}, {"a/b", ZIP_FL_ENC_UTF_8}}));
+        const auto distinct = ZipCatalog::load(separators, {});
+        QVERIFY2(distinct.catalog, qPrintable(distinct.error));
+        const auto &nodes = distinct.catalog->nodes();
+        QCOMPARE(nodes.at(0).children.size(), 2);
+        const auto &literal = nodes.at(nodes.at(0).children.at(0));
+        QCOMPARE(literal.name, QStringLiteral("a\\b"));
+        QCOMPARE(literal.ordinal.value_or(9), quint64(0));
+        const auto &directory = nodes.at(nodes.at(0).children.at(1));
+        QVERIFY(directory.inferred);
+        QCOMPARE(directory.name, QStringLiteral("a"));
+        QCOMPARE(nodes.at(directory.children.first()).ordinal.value_or(9), quint64(1));
+
+        const QString duplicates = dir.filePath("duplicates.zip");
+        QVERIFY(create(duplicates, {{"dupa", ZIP_FL_ENC_UTF_8}, {"dupb", ZIP_FL_ENC_UTF_8}}));
+        QFile duplicateFile(duplicates);
+        QVERIFY(duplicateFile.open(QIODevice::ReadOnly));
+        QByteArray duplicateBytes = duplicateFile.readAll();
+        duplicateFile.close();
+        QCOMPARE(duplicateBytes.count("dupb"), 2);
+        duplicateBytes.replace("dupb", "dupa");
+        QVERIFY(duplicateFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(duplicateFile.write(duplicateBytes), duplicateBytes.size());
+        duplicateFile.close();
+        QVERIFY(!ZipCatalog::load(duplicates, {}).catalog);
+        QVERIFY(duplicateFile.open(QIODevice::ReadOnly));
+        QCOMPARE(duplicateFile.readAll(), duplicateBytes);
+        duplicateFile.close();
+
+        const QString collision = dir.filePath("collision.zip");
+        const QByteArray utf8 = QString::fromUtf8(u8"├⌐").toUtf8();
+        // A fixture from Python zipfile with two empty entries: an unflagged CP437 name
+        // and the same logical name with ZIP's UTF-8 flag, rejected only after decoding
+        const QByteArray collisionBytes = QByteArray::fromHex(
+            "504b03041400000000000000210000000000000000000000000002000000c3a9"
+            "504b03041400000800000000210000000000000000000000000006000000e2949ce28c90"
+            "504b0102140314000000000000002100000000000000000000000000020000000000000000000000800100000000c3a9"
+            "504b0102140314000008000000002100000000000000000000000000060000000000000000000000800120000000e2949ce28c90"
+            "504b0506000000000200020064000000440000000000");
+        QFile collisionFile(collision);
+        QVERIFY(collisionFile.open(QIODevice::WriteOnly));
+        QCOMPARE(collisionFile.write(collisionBytes), collisionBytes.size());
+        collisionFile.close();
+        // Strict archive-open succeeds, but its decoded paths collide
+        const QByteArray nativePath = QFile::encodeName(collision);
+        int nativeError = 0;
+        zip_t *native = zip_open(nativePath.constData(), ZIP_RDONLY | ZIP_CHECKCONS, &nativeError);
+        QVERIFY2(native, qPrintable(QString::number(nativeError)));
+        const QByteArray first = zip_get_name(native, 0, ZIP_FL_ENC_STRICT);
+        const QByteArray second = zip_get_name(native, 1, ZIP_FL_ENC_STRICT);
+        zip_discard(native);
+        QCOMPARE(first, utf8);
+        QCOMPARE(second, utf8);
+        const auto rejected = ZipCatalog::load(collision, {});
+        QVERIFY(!rejected.catalog);
+        QCOMPARE(rejected.error, QStringLiteral("Duplicate ZIP member path"));
+
+        const QString deep = dir.filePath("deep.zip");
+        QByteArray deepName;
+        for (int i = 0; i < 129; ++i) {
+            if (i) deepName += '/';
+            deepName += 'x';
+        }
+        QVERIFY(create(deep, {{deepName, ZIP_FL_ENC_UTF_8}}));
+        QVERIFY(!ZipCatalog::load(deep, {}).catalog);
+        const QString longName = dir.filePath("long.zip");
+        QVERIFY(create(longName, {{QByteArray(256, 'x'), ZIP_FL_ENC_UTF_8}}));
+        QVERIFY(!ZipCatalog::load(longName, {}).catalog);
+
+        const QString huge = dir.filePath("huge.zip");
+        QFile sparse(huge);
+        QVERIFY(sparse.open(QIODevice::WriteOnly));
+        constexpr qint64 cap = 2LL * 1024 * 1024 * 1024;
+        QVERIFY(sparse.resize(cap));
+        sparse.close();
+        // At the cap the file reaches ZIP validation. One byte above it is rejected before opening
+        const auto atLimit = ZipCatalog::load(huge, {});
+        QVERIFY(!atLimit.catalog);
+        QCOMPARE(atLimit.error, QStringLiteral("Invalid or unsupported ZIP archive"));
+        QVERIFY(sparse.open(QIODevice::ReadWrite));
+        QVERIFY(sparse.resize(cap + 1));
+        sparse.close();
+        const auto overLimit = ZipCatalog::load(huge, {});
+        QVERIFY(!overLimit.catalog);
+        QCOMPARE(overLimit.error, QStringLiteral("Archive is unavailable or exceeds the size limit"));
+    }
+
+    void zipArchivesShareWorkAndBoundLiveCatalogs()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString seed = directory.filePath("seed.zip");
+        int error = 0;
+        zip_t *archive = zip_open(QFile::encodeName(seed).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+        QVERIFY(archive);
+        zip_source_t *content = zip_source_buffer(archive, "", 0, 0);
+        QVERIFY(content);
+        QVERIFY(zip_file_add(archive, "entry", content, ZIP_FL_ENC_UTF_8) >= 0);
+        QCOMPARE(zip_close(archive), 0);
+
+        FileOps effects;
+        std::array<std::unique_ptr<Backend>, 6> panes;
+        for (auto &pane : panes) {
+            pane = std::make_unique<Backend>(directory.path());
+            pane->setFileOps(&effects);
+        }
+        panes[0]->exploreZip(seed);
+        panes[1]->exploreZip(seed);
+        QVERIFY(panes[0]->archiveLoading());
+        QVERIFY(panes[1]->archiveLoading());
+        QTRY_VERIFY(panes[0]->archiveLocation());
+        QTRY_VERIFY(panes[1]->archiveLocation());
+        QCOMPARE(panes[0]->folder()->get(0).value("archiveId"), panes[1]->folder()->get(0).value("archiveId"));
+        QVERIFY(!panes[0]->folder()->get(0).value("archiveId").toString().isEmpty());
+
+        for (int i = 2; i < 6; ++i) {
+            const QString path = directory.filePath(QString::number(i) + ".zip");
+            QVERIFY(QFile::copy(seed, path));
+            panes[i]->exploreZip(path);
+            if (i < 4)
+                QTRY_VERIFY(panes[i]->archiveLocation());
+        }
+        QVERIFY(!panes[5]->archiveLoading());
+        QVERIFY(!panes[5]->message().isEmpty());
+        QTRY_VERIFY(panes[2]->archiveLocation());
+        QTRY_VERIFY(panes[3]->archiveLocation());
+        QTRY_VERIFY(!panes[4]->archiveLoading());
+        QVERIFY(!panes[4]->archiveLocation());
+        QVERIFY(!panes[4]->message().isEmpty());
+
+        panes[1].reset();
+        panes[2].reset();
+        panes[5]->exploreZip(directory.filePath("5.zip"));
+        QTRY_VERIFY(panes[5]->archiveLocation());
+        QVERIFY(panes[5]->folder()->get(0).value("archiveId") != panes[0]->folder()->get(0).value("archiveId"));
+    }
+
+    void zipImmediateRetryWaitsForCancelledReader()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        QVERIFY(QDir(directory.path()).mkdir("elsewhere"));
+        const QString seed = directory.filePath("retry.zip");
+        int error = 0;
+        zip_t *archive = zip_open(QFile::encodeName(seed).constData(), ZIP_CREATE | ZIP_TRUNCATE, &error);
+        QVERIFY(archive);
+        zip_source_t *source = zip_source_buffer(archive, "", 0, 0);
+        QVERIFY(source);
+        QVERIFY(zip_file_add(archive, "entry", source, ZIP_FL_ENC_UTF_8) >= 0);
+        QCOMPARE(zip_close(archive), 0);
+        QStringList witnesses;
+        for (int i = 0; i < 3; ++i) {
+            const QString path = directory.filePath(QStringLiteral("witness%1.zip").arg(i));
+            QVERIFY(QFile::copy(seed, path));
+            witnesses.append(path);
+        }
+        const int watchFd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        QVERIFY(watchFd >= 0);
+        const auto closeWatch = qScopeGuard([&] { ::close(watchFd); });
+        QVERIFY(inotify_add_watch(watchFd, QFile::encodeName(seed).constData(), IN_OPEN | IN_CLOSE_NOWRITE) >= 0);
+        QByteArray intervals;
+        bool overflow = false;
+        const auto drain = [&] {
+            alignas(inotify_event) char buffer[4096];
+            for (;;) {
+                const ssize_t length = ::read(watchFd, buffer, sizeof(buffer));
+                if (length <= 0) break;
+                for (ssize_t at = 0; at < length;) {
+                    const auto *event = reinterpret_cast<const inotify_event *>(buffer + at);
+                    if (event->mask & IN_Q_OVERFLOW) overflow = true;
+                    if (event->mask & IN_OPEN) intervals += 'O';
+                    if (event->mask & IN_CLOSE_NOWRITE) intervals += 'C';
+                    at += sizeof(inotify_event) + event->len;
+                }
+            }
+        };
+        FileOps effects;
+        std::array<std::unique_ptr<Backend>, 6> panes;
+        for (auto &pane : panes) {
+            pane = std::make_unique<Backend>(directory.path());
+            pane->setFileOps(&effects);
+        }
+        panes[0]->exploreZip(seed);
+        QVERIFY(panes[0]->archiveLoading());
+        pollfd watchPoll{watchFd, POLLIN, 0};
+        QCOMPARE(::poll(&watchPoll, 1, 5000), 1);
+        drain();
+        QVERIFY(intervals.startsWith('O'));
+        QVERIFY(!overflow);
+
+        panes[0]->navigate(directory.filePath("elsewhere"));
+        QVERIFY(!panes[0]->archiveLoading());
+        panes[1]->exploreZip(directory.filePath("./retry.zip"));
+        panes[2]->exploreZip(seed);
+        QVERIFY(panes[1]->archiveLoading());
+        QVERIFY(panes[2]->archiveLoading());
+        for (int i = 0; i < 3; ++i) {
+            panes[i + 3]->exploreZip(witnesses.at(i));
+            QVERIFY2(panes[i + 3]->archiveLoading(), qPrintable(panes[i + 3]->message()));
+        }
+        for (int i = 3; i < 6; ++i) panes[i].reset();
+        QTRY_VERIFY(panes[1]->archiveLocation());
+        QTRY_VERIFY(panes[2]->archiveLocation());
+        QVERIFY(!panes[0]->archiveLocation());
+        QCOMPARE(panes[0]->path(), directory.filePath("elsewhere"));
+        const auto firstId = panes[1]->folder()->get(0).value("archiveId").toString();
+        QVERIFY(!firstId.isEmpty());
+        QCOMPARE(panes[2]->folder()->get(0).value("archiveId").toString(), firstId);
+        drain();
+        QVERIFY(!overflow);
+        // A worker that finished before cancellation can satisfy both retries without reopening
+        QVERIFY2(intervals == "OC" || intervals == "OCOC", intervals.constData());
+    }
+
+    void folderSizeCountsLogicalBytesAndClassifiesFailures()
+    {
+        using namespace FolderSizes;
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QDir dir(home.path());
+        QVERIFY(dir.mkpath("root/folder/inner"));
+        QVERIFY(dir.mkdir("root/empty"));
+        QVERIFY(dir.mkdir("outside"));
+        write(home.filePath("outside/excluded"), QByteArray(99, 'x'));
+        write(home.filePath("root/folder/.hidden"), "abc");
+        write(home.filePath("root/folder/inner/data"), "12345");
+        QFile sparse(home.filePath("root/folder/sparse"));
+        QVERIFY(sparse.open(QIODevice::WriteOnly));
+        QVERIFY(sparse.resize(4096));
+        sparse.close();
+        const auto native = [&](const char *path) { return QFile::encodeName(home.filePath(path)); };
+        QCOMPARE(::link(native("root/folder/inner/data"), native("root/folder/alias")), 0);
+        QCOMPARE(::symlink(native("outside"), native("root/folder/link")), 0);
+        QCOMPARE(::symlink("absent", native("root/folder/broken")), 0);
+        QCOMPARE(::mkfifo(native("root/folder/pipe"), 0600), 0);
+        QCOMPARE(::symlink(native("root"), native("linked")), 0);
+
+        const int fd = ::open(native("linked"), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        QVERIFY(fd >= 0);
+        const Identity anchor = identity(fd);
+        ::close(fd);
+        QVERIFY(anchor.mount != 0);
+        const auto request = [&](const char *leaf) {
+            const auto path = home.filePath(QStringLiteral("linked/") + QString::fromLatin1(leaf));
+            struct stat info{};
+            ::stat(QFile::encodeName(path), &info);
+            return Request{home.filePath("linked"), path, anchor, quint64(info.st_ino), quint64(info.st_dev), 0, 0};
+        };
+        const Request folder = request("folder");
+        const Result total = measure(folder);
+        QCOMPARE(total.state, State::Known);
+        QCOMPARE(total.bytes, 4109);
+        const Result empty = measure(request("empty"));
+        QCOMPARE(empty.state, State::Known);
+        QCOMPARE(empty.bytes, 0);
+        QCOMPARE(measure(request("missing")).state, State::Unavailable);
+        int checkpoints = 0;
+        QCOMPARE(measure(folder, [&] { return ++checkpoints > 3; }).state, State::Unavailable);
+        QVERIFY(checkpoints > 3);
+
+        const auto inner = native("root/folder/inner");
+        if (geteuid() != 0) {
+            QCOMPARE(::chmod(inner, 0), 0);
+            const auto restore = qScopeGuard([&] { ::chmod(inner, 0700); });
+            const Result partial = measure(folder);
+            QCOMPARE(partial.state, State::Partial);
+            QCOMPARE(partial.bytes, 4104);
+        }
+        bool swappedChild = false;
+        checkpoints = 0;
+        const Result childRace = measure(folder, [&] {
+            if (++checkpoints == 2)
+                swappedChild = ::rename(inner, native("saved-inner")) == 0
+                    && ::symlink(native("outside"), inner) == 0;
+            return false;
+        });
+        QVERIFY(swappedChild);
+        QCOMPARE(childRace.state, State::Unavailable);
+        QCOMPARE(childRace.bytes, 0);
+        QCOMPARE(::unlink(inner), 0);
+        QCOMPARE(::rename(native("saved-inner"), inner), 0);
+
+        // Substitute the committed navigation anchor after the size walk starts
+        bool replaced = false;
+        checkpoints = 0;
+        const Result raced = measure(folder, [&] {
+            if (++checkpoints == 2)
+                replaced = ::rename(native("linked"), native("old-link")) == 0
+                    && ::symlink(native("outside"), native("linked")) == 0;
+            return false;
+        });
+        QVERIFY(replaced);
+        QCOMPARE(raced.state, State::Unavailable);
+        QCOMPARE(raced.bytes, 0);
+    }
+
+    void folderSizeDemandIsSharedAndUnsubscribedResultsAreDiscarded()
+    {
+        using namespace FolderSizes;
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkdir("one"));
+        QVERIFY(QDir(home.path()).mkdir("two"));
+        write(home.filePath("one/data"), "abc");
+        write(home.filePath("two/data"), "other");
+        const int fd = ::open(QFile::encodeName(home.path()), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        QVERIFY(fd >= 0);
+        const Identity anchor = identity(fd);
+        ::close(fd);
+        const auto request = [&](const char *leaf) {
+            const QString path = home.filePath(QString::fromLatin1(leaf));
+            struct stat info{};
+            ::stat(QFile::encodeName(path), &info);
+            return Request{home.path(), path, anchor, quint64(info.st_ino), quint64(info.st_dev), 0, 0};
+        };
+
+        auto &jobs = Jobs::instance();
+        QObject first, second;
+        const auto start = jobs.startedCount();
+        bool calledFirst = false;
+        bool calledSecond = false;
+        Result secondResult;
+        QVERIFY(jobs.request(request("one"), &first, [&](Result) { calledFirst = true; }));
+        QVERIFY(jobs.request(request("one"), &second, [&](Result result) {
+            secondResult = result;
+            calledSecond = true;
+        }));
+        QCOMPARE(jobs.startedCount(), start + 1);
+        jobs.release(&first, request("one").path);
+        QTRY_VERIFY(calledSecond);
+        QVERIFY(!calledFirst);
+        QCOMPARE(secondResult.state, State::Known);
+        QCOMPARE(secondResult.bytes, 3);
+        QVERIFY(jobs.request(request("two"), &first, [&](Result) { calledFirst = true; }));
+        jobs.release(&first, request("two").path);
+        QTRY_COMPARE(jobs.activeCount(), 0);
+        QVERIFY(!calledFirst);
+
+        QList<Request> distinct;
+        for (int i = 0; i <= Jobs::admissionLimit; ++i) {
+            const QByteArray name = QByteArray::number(i);
+            QVERIFY(QDir(home.path()).mkdir(QString::fromLatin1(name)));
+            distinct << request(name.constData());
+        }
+        for (int i = 0; i < distinct.size(); ++i) {
+            const bool admitted = jobs.request(distinct.at(i), &first, [&](Result) { calledFirst = true; });
+            QCOMPARE(admitted, i < Jobs::admissionLimit);
+        }
+        QCOMPARE(jobs.activeCount(), Jobs::workerLimit);
+        QCOMPARE(jobs.admittedCount(), Jobs::admissionLimit);
+        for (const Request &outstanding : std::as_const(distinct))
+            jobs.release(&first, outstanding.path);
+        QTRY_COMPARE(jobs.activeCount(), 0);
+        QCOMPARE(jobs.admittedCount(), 0);
+        QVERIFY(!calledFirst);
+    }
+
+    void folderSizeReusesOnlyFreshMatchingChildSubtotals()
+    {
+        using namespace FolderSizes;
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkpath("parent/child"));
+        for (int i = 0; i < 32; ++i)
+            write(home.filePath(QString("parent/child/%1").arg(i)), "abc");
+        const auto identify = [](const QString &path) {
+            const int fd = ::open(QFile::encodeName(path), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (fd < 0)
+                return Identity{};
+            const auto id = identity(fd);
+            ::close(fd);
+            return id;
+        };
+        const QString parent = home.filePath("parent");
+        const QString child = home.filePath("parent/child");
+        const auto childId = identify(child);
+        const auto parentId = identify(parent);
+        const Result measured = measure({parent, child, parentId, childId.inode, childId.device, 0, 0});
+        QCOMPARE(measured.state, State::Known);
+        QCOMPARE(measured.bytes, 96);
+
+        struct stat listedChild{};
+        QCOMPARE(::stat(QFile::encodeName(child), &listedChild), 0);
+        Request request{home.path(), parent, identify(home.path()), parentId.inode, parentId.device, 0, 0};
+        request.children.insert("child", {childId.inode, childId.device, listedChild.st_ctim.tv_sec,
+                                          qint32(listedChild.st_ctim.tv_nsec), measured.bytes, measured.freshUntil});
+        int checkpoints = 0;
+        const auto bounded = [&] { return ++checkpoints > 15; };
+        const Result reused = measure(request, bounded);
+        QCOMPARE(reused.state, State::Known);
+        QCOMPARE(reused.bytes, measured.bytes);
+        QVERIFY(reused.freshUntil <= measured.freshUntil);
+
+        write(home.filePath("parent/child/new"), "xy");
+        checkpoints = 0;
+        QCOMPARE(measure(request, bounded).state, State::Unavailable);
+        QCOMPARE(measure(request).bytes, 98);
+    }
+
+    void folderSizeValuesSurviveSharedEvictionAndRefreshOnlyOnDemand()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QDir dir(home.path());
+        QVERIFY(dir.mkpath("anchor/pinned"));
+        QVERIFY(dir.mkdir("many"));
+        write(home.filePath("anchor/pinned/data"), "abc");
+        for (int i = 0; i < FolderSizes::Jobs::cacheLimit + 10; ++i)
+            QVERIFY(dir.mkdir(QString("many/%1").arg(i)));
+
+        auto &jobs = FolderSizes::Jobs::instance();
+        FolderModel original;
+        original.setPath(home.filePath("anchor"));
+        QTRY_COMPARE(original.count(), 1);
+        original.setFolderSizeRange(0, 0);
+        auto originalState = [&] { return original.get(0).value("folderSizeState").toString(); };
+        QTRY_COMPARE(originalState(), QString("known"));
+        QCOMPARE(original.get(0).value("folderTotalBytes").toLongLong(), 3);
+
+        FolderModel scanning;
+        scanning.setPath(home.filePath("many"), "size", false);
+        QTRY_COMPARE(scanning.count(), FolderSizes::Jobs::cacheLimit + 10);
+        const auto started = jobs.startedCount();
+        int activePeak = 0;
+        int admissionPeak = 0;
+        const auto done = [&] {
+            activePeak = qMax(activePeak, jobs.activeCount());
+            admissionPeak = qMax(admissionPeak, jobs.admittedCount());
+            return jobs.startedCount() == started + scanning.count() && jobs.activeCount() == 0;
+        };
+        scanning.setFolderSizeRange(0, 1);
+        QTRY_VERIFY(done());
+        QVERIFY(activePeak <= FolderSizes::Jobs::workerLimit);
+        QVERIFY(admissionPeak <= FolderSizes::Jobs::admissionLimit);
+        QCOMPARE(jobs.cachedCount(), FolderSizes::Jobs::cacheLimit);
+        QCOMPARE(scanning.get(scanning.count() - 1).value("folderSizeState").toString(), QString("known"));
+        QCOMPARE(originalState(), QString("known"));
+        const auto after = jobs.startedCount();
+        original.setFolderSizeRange(-1, -1);
+        original.setFolderSizeRange(0, 0);
+        QCoreApplication::processEvents();
+        QCOMPARE(jobs.startedCount(), after);
+        QCOMPARE(originalState(), QString("known"));
+
+        original.setFolderSizeRange(-1, -1);
+        write(home.filePath("anchor/pinned/data"), "123456789");
+        original.invalidateFolderSizes(home.filePath("anchor/pinned/data"));
+        QCOMPARE(originalState(), QString("pending"));
+        QCoreApplication::processEvents();
+        QCOMPARE(jobs.startedCount(), after);
+        original.setFolderSizeRange(0, 0);
+        QTRY_COMPARE(originalState(), QString("known"));
+        QCOMPARE(original.get(0).value("folderTotalBytes").toLongLong(), 9);
+        QCOMPARE(jobs.startedCount(), after + 1);
+    }
+
+    void folderSizeWatcherRefreshesChangesAndNavigationKeepsIdentity()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        QDir dir(home.path());
+        QVERIFY(dir.mkpath("left/child"));
+        QVERIFY(dir.mkpath("right/child"));
+        write(home.filePath("left/child/one"), "abc");
+        write(home.filePath("right/child/one"), "123456789");
+
+        FolderModel model;
+        model.setPath(home.filePath("left"));
+        model.setFolderSizeRange(0, 0);
+        const auto bytes = [&] { return model.get(0).value("folderTotalBytes").toLongLong(); };
+        QTRY_COMPARE(bytes(), 3);
+        bool invalidated = false;
+        connect(&model, &QAbstractItemModel::dataChanged, &model,
+                [&](const QModelIndex &, const QModelIndex &, const QList<int> &roles) {
+            if (roles.contains(FolderModel::FolderSizeStateRole))
+                invalidated |= model.get(0).value("folderSizeState").toString() == "pending";
+        });
+        write(home.filePath("left/child/two"), "xy");
+        QTRY_VERIFY(invalidated);
+        QTRY_COMPARE(bytes(), 5);
+
+        model.refresh();
+        model.setPath(home.filePath("right"));
+        QTRY_COMPARE(model.get(0).value("path").toString(), home.filePath("right/child"));
+        QTRY_COMPARE(bytes(), 9);
+        QVERIFY(model.get(0).value("folderSizeState").toString() == "known");
+    }
+
     void foldersRememberTheirOrderAndPassItDown()
     {
         QTemporaryDir home;
@@ -4326,24 +4894,41 @@ private slots:
         QVERIFY(!ops.canExtract({}));
     }
 
-    void openingAnArchiveExtractsIt()
+    void openingANonZipArchiveExtractsIt()
     {
-        // Double-clicking (or Return on) an archive unpacks it beside
-        // itself, as Extract does, instead of handing it to an app.
         if (QStandardPaths::findExecutable("bsdtar").isEmpty())
             QSKIP("Extracting needs bsdtar.");
         QTemporaryDir dir, source;
         write(source.filePath("a.txt"), "a");
         write(source.filePath("b.txt"), "b");
-        pack(dir.filePath("notes.zip"), source.path(), {"a.txt", "b.txt"});
+        pack(dir.filePath("notes.tar.gz"), source.path(), {"a.txt", "b.txt"});
         Backend backend(dir.path());
         FileOps ops;
         backend.setFileOps(&ops);
         QSignalSpy done(&ops, &FileOps::done);
-        backend.open(dir.filePath("notes.zip"));
+        backend.open(dir.filePath("notes.tar.gz"));
         QVERIFY(done.wait(5000));
         QCOMPARE(contents(dir.filePath("notes/a.txt")), QByteArray("a"));
-        QCOMPARE(everything(dir.path()), QStringList({"notes", "notes.zip"}));
+        QCOMPARE(everything(dir.path()), QStringList({"notes", "notes.tar.gz"}));
+    }
+
+    void openingAZipInAChooserPicksIt()
+    {
+        QTemporaryDir dir;
+        const QString path = dir.filePath("chosen.zip");
+        write(path, "chooser fixture");
+        FileOps ops;
+        Backend backend(dir.path());
+        backend.setFileOps(&ops);
+        QVERIFY(backend.canExploreZip(path));
+        backend.setChoosing(true);
+        QSignalSpy chosen(&backend, &Backend::chosen);
+        backend.open(path);
+        QCOMPARE(chosen.size(), 1);
+        QCOMPARE(chosen.at(0).at(0).toString(), path);
+        QVERIFY(!backend.archiveLoading());
+        QVERIFY(!backend.archiveLocation());
+        QCOMPARE(everything(dir.path()), QStringList({"chosen.zip"}));
     }
 
     void extractAsksWhenTheNameIsTaken()
@@ -4363,10 +4948,13 @@ private slots:
         FileOps ops;
         QSignalSpy done(&ops, &FileOps::done), clash(&ops, &FileOps::clashChanged);
         ops.extract({dir.filePath("notes.zip")});
+        QVERIFY(ops.needsPane());
         QVERIFY(clash.wait(5000));
         QCOMPARE(ops.clash().value("name").toString(), QString("notes"));
         QCOMPARE(ops.clash().value("merge").toBool(), true);
+        QVERIFY(ops.needsPane());
         ops.dropClash();
+        QVERIFY(!ops.needsPane());
         QTRY_COMPARE(everything(dir.path()), QStringList({"notes", "notes.zip"}));
         QCOMPARE(everything(dir.filePath("notes")), QStringList({"a.txt"}));
 
@@ -5802,9 +6390,12 @@ private slots:
         FileManager1 fm(&windows);
         const auto opened = [&] {
             QList<Backend *> backends;
-            for (QWindow *w : QGuiApplication::topLevelWindows())
-                if (qmlContext(w) && qmlContext(w)->engine() == &engine && w->isVisible())
-                    backends << qmlContext(w)->contextProperty("backend").value<Backend *>();
+            for (QWindow *w : QGuiApplication::topLevelWindows()) {
+                if (qmlContext(w) && qmlContext(w)->engine() == &engine && w->isVisible()) {
+                    auto *pane = w->property("leftPane").value<QObject *>();
+                    backends << (pane ? pane->property("paneBackend").value<Backend *>() : nullptr);
+                }
+            }
             return backends;
         };
         const auto closeWindows = qScopeGuard([&] {

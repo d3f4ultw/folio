@@ -3,11 +3,14 @@
 #include <functional>
 
 #include <QObject>
+#include <QIODevice>
 #include <QSocketNotifier>
 #include <QVariantMap>
 #include <QVector>
 
 #include "foldermodel.h"
+
+struct ZipPreviewFile;
 
 // The state behind `folio preview`: the file being looked at, its siblings
 // to step through, and which viewer shows it. It runs in its own process, as
@@ -38,6 +41,9 @@ class Previewer : public QObject {
     Q_PROPERTY(bool readingText READ readingText NOTIFY changed)
     Q_PROPERTY(QString type READ type NOTIFY changed)
     Q_PROPERTY(QString home READ home CONSTANT)
+    Q_PROPERTY(bool archiveMember READ archiveMember NOTIFY changed)
+    Q_PROPERTY(QString archivePreviewMessage READ archivePreviewMessage NOTIFY changed)
+    Q_PROPERTY(QIODevice *archiveVideoDevice READ archiveVideoDevice NOTIFY changed)
 
 public:
     explicit Previewer(QObject *parent = nullptr);
@@ -49,6 +55,7 @@ public:
     // Shows the file right away, then lists its folder in the background so
     // the arrow keys can step to its neighbours.
     void start(const QString &path, bool showHidden, const QString &sort, bool foldersFirst = false);
+    void startArchiveMember(const QString &path, const QString &fingerprint, quint64 ordinal, const QString &member);
     // Reads paths from stdin and reports steps on stdout; the tests leave
     // stdin and stdout alone and talk through receive() and reported().
     void connectToFolio(bool overStdio = true);
@@ -70,6 +77,9 @@ public:
     bool readingText() const { return m_readingText; }
     QString type() const;
     QString home() const;
+    bool archiveMember() const { return m_archiveMember; }
+    QString archivePreviewMessage() const { return m_archivePreviewMessage; }
+    QIODevice *archiveVideoDevice() const { return m_archiveVideo.get(); }
 
     // Whether `path` names an entry the preview window can open (including
     // dangling symlinks and symlink loops, which show their link status).
@@ -128,6 +138,11 @@ private:
     int m_index = -1;
     QString m_viewer;
     QString m_text;
+    bool m_archiveMember = false;
+    QString m_archivePreviewMessage;
+    QString m_archiveUrl;
+    std::shared_ptr<ZipPreviewFile> m_archiveFile;
+    std::shared_ptr<QIODevice> m_archiveVideo;
     // The type read from what the shown file holds when its name gave none, for this showing only: a file written since is read again.
     QString m_readType;
     // Where an invalid symlink points, shown in the preview window.

@@ -24,7 +24,13 @@ DropArea {
 
     anchors.fill: parent
     enabled: folder.length > 0 || trashes
-    keys: ["text/uri-list"]
+    keys: ["text/uri-list", "application/x-folio-zip-copy"]
+    function zipToken(drag) {
+        const format = "application/x-folio-zip-copy"
+        if (drag.formats.indexOf(format) < 0 || (typeof chooser !== "undefined" && chooser))
+            return ""
+        return drag.getDataAsString(format)
+    }
 
     // The folder and file work the hint was last given to: taken back when
     // the drag leaves, and when this goes or its target changes under it (a
@@ -32,6 +38,7 @@ DropArea {
     property string hovering: ""
     property var hoveringOps: null
     property var hoveringUrls: []
+    property string hoveringToken: ""
     function unhover() {
         if (hovering.length === 0)
             return
@@ -40,18 +47,23 @@ DropArea {
         hovering = ""
         hoveringOps = null
         hoveringUrls = []
+        hoveringToken = ""
     }
     // What a drop here would do is said in the window while it's held
     // here: copy or move, as Ctrl and Shift choose.
     onEntered: (drag) => {
-        drag.accepted = trashes ? drag.hasUrls : ops.canDrop(drag.urls, folder)
+        const token = zipToken(drag)
+        drag.accepted = token ? !trashes && ops.canDropZip(token, folder)
+                              : trashes ? drag.hasUrls : drag.hasUrls && ops.canDrop(drag.urls, folder)
         if (drag.accepted && !trashes) {
             if (hovering.length > 0 && (hovering !== folder || hoveringOps !== ops))
                 unhover()
             hovering = folder
             hoveringOps = ops
             hoveringUrls = drag.urls
-            ops.hoverDrop(drag.urls, folder)
+            hoveringToken = token
+            if (token) ops.hoverZipDrop(token, folder)
+            else ops.hoverDrop(drag.urls, folder)
         } else {
             unhover()
         }
@@ -63,18 +75,28 @@ DropArea {
             return
         const urls = hoveringUrls
         const target = hovering
+        const token = hoveringToken
         unhover()
-        if (containsDrag && !trashes && ops && target === folder && ops.canDrop(urls, folder)) {
+        if (containsDrag && !trashes && ops && target === folder
+                && (token ? ops.canDropZip(token, folder) : ops.canDrop(urls, folder))) {
             hovering = folder
             hoveringOps = ops
             hoveringUrls = urls
-            ops.hoverDrop(urls, folder)
+            hoveringToken = token
+            if (token) ops.hoverZipDrop(token, folder)
+            else ops.hoverDrop(urls, folder)
         }
     }
     onEnabledChanged: unhover()
     Component.onDestruction: unhover()
     onDropped: (drop) => {
         unhover()
+        const token = zipToken(drop)
+        if (token) {
+            if (!trashes && ops.dropZip(token, folder)) drop.accept(Qt.CopyAction)
+            else drop.accepted = false
+            return
+        }
         let action = Qt.IgnoreAction
         if (trashes) {
             if (!drop.hasUrls)

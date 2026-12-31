@@ -1,5 +1,8 @@
 #pragma once
 
+#include "foldersizes.h"
+#include "zipcatalog.h"
+
 #include <QAbstractListModel>
 #include <QQmlParserStatus>
 #include <functional>
@@ -32,6 +35,7 @@ class FolderModel : public QAbstractListModel, public QQmlParserStatus {
     Q_PROPERTY(QString sortMode READ sortMode WRITE setSortMode NOTIFY sortModeChanged)
     Q_PROPERTY(bool foldersFirst READ foldersFirst WRITE setFoldersFirst NOTIFY foldersFirstChanged)
     Q_PROPERTY(int selectedCount READ selectedCount NOTIFY selectionChanged)
+    Q_PROPERTY(QVariantMap selectionSummary READ selectionSummary NOTIFY selectionSummaryChanged)
     // Set, the folder lists what matches it here and in every folder below.
     Q_PROPERTY(QString query READ query WRITE setQuery NOTIFY queryChanged)
     // Set, the folder lists only its own items whose names contain it
@@ -62,6 +66,9 @@ public:
         IconRole,
         DepthRole,
         ExpandedRole,
+        FolderSizeStateRole,
+        FolderTotalBytesRole,
+        ArchiveIdRole,
     };
 
     struct Entry {
@@ -83,6 +90,13 @@ public:
         // How deep in the tree: 0 for the folder's own items, 1 for those of
         // a folder opened in place under them, and so on.
         int depth = 0;
+        quint64 folderInode = 0;
+        quint64 folderDevice = 0;
+        quint64 folderMount = 0;
+        qint64 folderChangedSeconds = 0;
+        qint32 folderChangedNanos = 0;
+        QString archiveId;
+        const QString &key() const { return archiveId.isEmpty() ? path : archiveId; }
     };
 
     explicit FolderModel(QObject *parent = nullptr);
@@ -93,6 +107,11 @@ public:
     QHash<int, QByteArray> roleNames() const override;
 
     QString path() const { return m_path; }
+    Q_INVOKABLE QString locationKey() const;
+    void setArchive(std::shared_ptr<const ZipCatalog> catalog, int directory, const QString &sort, bool foldersFirst);
+    static QString archiveId(const ZipCatalog &catalog, int node);
+    static int archiveIndex(const ZipCatalog &catalog, const QString &id);
+    static QString archiveLabel(const QString &name);
     int count() const { return m_entries.size(); }
     bool loading() const { return m_loading; }
     QString error() const { return m_error; }
@@ -120,6 +139,11 @@ public:
     void classBegin() override;
     void componentComplete() override;
     Q_INVOKABLE void reload();
+    Q_INVOKABLE void refresh();
+    Q_INVOKABLE void setFolderSizeRange(int first, int last);
+    Q_INVOKABLE void stopFolderSizes();
+    Q_INVOKABLE void setFolderSizeReorderDeferred(bool deferred);
+    Q_INVOKABLE void invalidateFolderSizes(const QString &path, bool descendants = true);
     Q_INVOKABLE void recount();
     Q_INVOKABLE QVariantMap get(int row) const;
     Q_INVOKABLE int indexOf(const QString &name) const;
@@ -130,6 +154,7 @@ public:
     // The selection, kept by path so it survives a re-read or a re-sort.
     // The views keep the cursor (the current item) themselves.
     int selectedCount() const { return m_selected.size(); }
+    QVariantMap selectionSummary() const;
     Q_INVOKABLE void selectOnly(int row);
     Q_INVOKABLE void toggleSelected(int row);
     Q_INVOKABLE void selectRange(int from, int to, bool add);
@@ -138,6 +163,7 @@ public:
     Q_INVOKABLE void clearSelection();
     Q_INVOKABLE bool isSelected(int row) const;
     Q_INVOKABLE QStringList selectedPaths() const;
+    QStringList selectedArchiveIds() const;
 
     // The tree: a folder opened in place lists its items right under it, a
     // level deeper, read in the background; closed, they go, and so does
@@ -164,7 +190,7 @@ public:
     // thread that sets it.
     static QVector<Entry> list(const QString &path, bool showHidden, const QString &sort, QString *error,
                                const std::function<bool()> &stop = {}, const QLocale &locale = QLocale(),
-                               bool foldersFirst = false);
+                               bool foldersFirst = false, FolderSizes::Identity *identity = nullptr);
     static Entry entryFor(const QFileInfo &info, const QMimeDatabase &mimes);
     // An entry as QML reads it, by the names of its fields.
     static QVariantMap toMap(const Entry &entry);
@@ -252,8 +278,11 @@ signals:
     void itemsChanged();
     void filterChanged();
     void selectionChanged();
+    void selectionSummaryChanged();
     void loaded();
     void expandableChanged();
+    void folderSizeOrderAboutToChange();
+    void folderSizeOrderChanged();
     // A folder opened in place couldn't be read (or read again), and was
     // closed: `message` says which, and why.
     void expandFailed(const QString &message);
@@ -274,6 +303,45 @@ private:
     static bool sameListing(const QVector<Entry> &a, const QVector<Entry> &b);
     void setError(const QString &error);
     void countFolders(quint64 generation, bool again = false);
+    QVariant folderSizeData(const Entry &entry, int role) const;
+    void syncFolderSizeRows();
+    void releaseFolderSizeRequests();
+    void invalidateAppliedFolderSizes(const QString &path, bool descendants, bool includeSelf);
+    void scheduleFolderSizes(int delay = 0);
+    void onFolderSizeCapacityAvailable();
+    void pumpFolderSizes();
+    void expireFolderSizes();
+    void scheduleFolderSizeExpiry();
+    bool requestFolderSize(const Entry &entry);
+    void commitFolderSizeOrder();
+    void notifyFolderSize(int row);
+    bool folderSizesEligible() const;
+
+    struct AppliedFolderSize {
+        FolderSizes::Result result;
+        quint64 inode;
+        quint64 device;
+        qint64 changedSeconds;
+        qint32 changedNanos;
+        quint64 mount;
+        int refreshInterval = FolderSizes::resultFreshnessMs;
+        bool stale = false;
+    };
+    QHash<QString, AppliedFolderSize> m_folderSizes;
+    QHash<QString, quint64> m_folderSizeRequests;
+    QSet<QString> m_sizeVisiblePaths;
+    FolderSizes::Identity m_sizeAnchor;
+    quint64 m_sizeRequestNumber = 0;
+    int m_sizeFirst = -1;
+    int m_sizeLast = -1;
+    int m_sizeScanRow = 0;
+    bool m_sizeListingCommitted = false;
+    bool m_sizeReorderDeferred = false;
+    bool m_sizeOrderDirty = false;
+    bool m_sizeOrderShown = false;
+    QTimer m_sizePump;
+    QTimer m_sizeOrderTimer;
+    QTimer m_sizeExpiry;
 
     QString m_path;
     QVector<Entry> m_entries;
@@ -281,6 +349,7 @@ private:
     mutable bool m_pathIndexDirty = true;
     void ensurePathIndex() const;
     QSet<QString> m_selected;
+    bool m_selectionSummaryPending = false;
     // The folders opened in place, by path, and what each was last read to
     // hold. One just opened is in m_expanded until its listing arrives.
     QSet<QString> m_expanded;
@@ -292,6 +361,9 @@ private:
     // Closes a folder that couldn't be read, saying why.
     void failExpanded(const QString &folder, const QString &error);
     void forgetExpanded();
+    void showExpanded(const QString &folder, const QVector<Entry> &items);
+    QVector<Entry> archiveEntries(int directory) const;
+    void reloadArchive();
     void setSelected(const QSet<QString> &paths);
     void pruneSelection();
     void emitRowsChanged(QVector<int> rows, int role);
@@ -319,6 +391,12 @@ private:
     // Whether a full recount is deferred (requested while loading) or under way.
     bool m_recountAll = false;
     QFileSystemWatcher m_watcher;
+    std::shared_ptr<const ZipCatalog> m_archive;
+    int m_archiveDirectory = 0;
+    QVector<Entry> m_archiveRootRows;
+    QString m_archiveRootSort;
+    bool m_archiveRootHidden = false;
+    bool m_archiveRootFoldersFirst = false;
     QTimer m_debounce;
     QTimer m_staleClear;
 };

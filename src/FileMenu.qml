@@ -19,6 +19,8 @@ FolioMenu {
     // The folder the click happened in.
     property string folder
 
+    property bool tabsEnabled: false
+    signal openTabRequested(string path)
     signal renameRequested(var target)
     signal newFolderRequested(string folder)
     signal deleteRequested(var paths)
@@ -44,10 +46,12 @@ FolioMenu {
     // synchronous content sniffing on the UI thread).
     property string targetMime: ""
     property var apps: []
-    // Opening an archive extracts it (as Backend::open does), so Open says
-    // Extract; a file chooser picks it instead, and a plugin opens its own.
-    readonly property bool extractsOnOpen: forItem && forFiles && !forFolder && !chooser && fileOps.canExtract([target.path])
-                                           && !fileOps.inTrash(target.path)
+    readonly property bool inChooser: typeof chooser !== "undefined" && !!chooser
+    readonly property bool zipTarget: forItem && forFiles && !forFolder && target.path.toLowerCase().endsWith(".zip")
+    readonly property bool exploresOnOpen: zipTarget && !inChooser && !trashView && paths.length === 1
+                                           && typeof backend.canExploreZip === "function" && backend.canExploreZip(target.path)
+    readonly property bool primaryExtracts: forItem && forFiles && !forFolder && !inChooser && !exploresOnOpen
+                                           && fileOps.canExtract([target.path]) && !fileOps.inTrash(target.path)
     // A file or a folder opens in any app that takes one: a folder too, so
     // a project opens in an editor from here, and the dialog is there even
     // when no app claims the type.
@@ -125,14 +129,32 @@ FolioMenu {
         onTriggered: fileMenu.emptyTrashRequested()
     }
     FolioMenuItem {
-        shown: fileMenu.forItem && fileMenu.targetMime !== "inode/symlink"
+        shown: fileMenu.forItem && !fileMenu.exploresOnOpen && fileMenu.targetMime !== "inode/symlink"
         // Names the app it opens in: "Open with Plain".
         readonly property string app: fileMenu.forItem && !fileMenu.forFolder ? fileOps.defaultAppName(fileMenu.targetMime) : ""
         //: %1 is the name of the app the file opens in, like "Plain".
-        text: fileMenu.forFolder ? qsTr("Open Folder") : fileMenu.extractsOnOpen ? qsTr("Extract")
+        text: fileMenu.forFolder ? qsTr("Open Folder") : fileMenu.primaryExtracts ? qsTr("Extract")
               : app ? qsTr("Open With %1").arg(app) : qsTr("Open")
+        keys: fileMenu.primaryExtracts && fileMenu.zipTarget ? "" : "⏎"
+        onTriggered: {
+            if (fileMenu.primaryExtracts && fileMenu.zipTarget)
+                fileOps.extract([fileMenu.target.path])
+            else
+                backend.open(fileMenu.target.path)
+        }
+    }
+    FolioMenuItem {
+        objectName: "exploreZip"
+        shown: fileMenu.exploresOnOpen
+        text: qsTr("Explore contents")
         keys: "⏎"
-        onTriggered: backend.open(fileMenu.target.path)
+        onTriggered: backend.exploreZip(fileMenu.target.path)
+    }
+    FolioMenuItem {
+        shown: fileMenu.tabsEnabled && fileMenu.forFolder && fileMenu.forFiles && !fileMenu.trashView
+               && !fileMenu.forSelection
+        text: qsTr("Open in New Tab")
+        onTriggered: fileMenu.openTabRequested(fileMenu.target.path)
     }
     // Every app that says it can open this type, the default first.
     FolioMenu {
@@ -227,9 +249,9 @@ FolioMenu {
         text: qsTr("Compress")
         onTriggered: fileOps.compress(fileMenu.paths)
     }
-    // Open says Extract already for one archive; this is for several.
+    // A browsable ZIP can still be extracted explicitly
     FolioMenuItem {
-        shown: fileMenu.archives && !(fileMenu.extractsOnOpen && !fileMenu.forSelection)
+        shown: fileMenu.archives && !(fileMenu.primaryExtracts && !fileMenu.forSelection)
         text: qsTr("Extract")
         onTriggered: fileOps.extract(fileMenu.paths)
     }

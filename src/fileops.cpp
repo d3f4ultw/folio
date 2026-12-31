@@ -6,6 +6,7 @@
 
 #include <QClipboard>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -14,6 +15,7 @@
 #include <QMimeData>
 #include <QMimeDatabase>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QSet>
 #include <QStorageInfo>
 #include <QStandardPaths>
@@ -23,10 +25,12 @@
 #include <QtConcurrent>
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits>
 #include <optional>
 #include <poll.h>
 #include <sys/stat.h>
@@ -46,6 +50,31 @@ static QList<FileOps::Change> s_undo, s_redo;
 static QList<FileOps *> s_everyone;
 static constexpr int historyLength = 50;
 static constexpr int stopCheckMs = 100;
+
+namespace {
+constexpr auto zipCopyMime = "application/x-folio-zip-copy";
+
+class ZipClipboardData final : public QMimeData {
+public:
+    explicit ZipClipboardData(ZipCatalog::CopySelection files) : selection(std::move(files)) {
+        setData(zipCopyMime, "1");
+    }
+
+    const ZipCatalog::CopySelection selection;
+};
+
+struct ZipDrag {
+    const FileOps *owner = nullptr;
+    QString token;
+    ZipCatalog::CopySelection selection;
+};
+ZipDrag zipDrag;
+
+bool zipCopyFolder(const QString &folder) {
+    return QDir::isAbsolutePath(folder) && !folder.contains(QChar::Null)
+        && !FileOps::inTrash(folder) && QFileInfo(folder).isDir();
+}
+}
 
 // Work under way in this Folio, whichever pane started it. Panes work side
 // by side, but an undo or redo runs alone, so nothing changes the items it
@@ -80,6 +109,8 @@ FileOps::FileOps(QObject *parent) : QObject(parent) {
 }
 
 FileOps::~FileOps() {
+    if (zipDrag.owner == this)
+        zipDrag = {};
     s_everyone.removeOne(this);
     s_working -= int(m_sideWork.size());
     release();
@@ -171,7 +202,8 @@ QStringList FileOps::pathsFrom(const QMimeData *data, bool *cut) {
 
 bool FileOps::canPaste() const {
     const auto *clipboard = QGuiApplication::clipboard();
-    return clipboard && !pathsFrom(clipboard->mimeData(), nullptr).isEmpty();
+    const QMimeData *data = clipboard ? clipboard->mimeData() : nullptr;
+    return dynamic_cast<const ZipClipboardData *>(data) || !pathsFrom(data, nullptr).isEmpty();
 }
 
 bool FileOps::isCut(const QString &path) const {
@@ -880,9 +912,46 @@ QStringList FileOps::transfer(const QStringList &paths, const QString &folder, M
     return made;
 }
 
+QStringList FileOps::zipImportClipboardPaths() const {
+    const auto *clipboard = QGuiApplication::clipboard();
+    return clipboard ? pathsFrom(clipboard->mimeData(), nullptr) : QStringList{};
+}
+
+void FileOps::copyZip(ZipCatalog::CopySelection selection) {
+    if (!selection.entries.isEmpty())
+        QGuiApplication::clipboard()->setMimeData(new ZipClipboardData(std::move(selection)));
+}
+
+QString FileOps::startZipDrag(ZipCatalog::CopySelection selection) {
+    zipDrag = {this, QUuid::createUuid().toString(QUuid::WithoutBraces), std::move(selection)};
+    return zipDrag.token;
+}
+
+bool FileOps::canDropZip(const QString &token, const QString &folder) const {
+    return !token.isEmpty() && token == zipDrag.token && zipCopyFolder(folder);
+}
+
+bool FileOps::dropZip(const QString &token, const QString &folder) {
+    if (!canDropZip(token, folder))
+        return false;
+    auto selection = std::move(zipDrag.selection);
+    zipDrag = {};
+    return copyZipTo(std::move(selection), folder);
+}
+
+void FileOps::endZipDrag(const QString &token) {
+    if (zipDrag.owner == this && zipDrag.token == token)
+        zipDrag = {};
+}
+
 void FileOps::paste(const QString &folder) {
+    const QMimeData *data = QGuiApplication::clipboard()->mimeData();
+    if (const auto *zip = dynamic_cast<const ZipClipboardData *>(data)) {
+        copyZipTo(zip->selection, folder);
+        return;
+    }
     bool cut = false;
-    const QStringList paths = pathsFrom(QGuiApplication::clipboard()->mimeData(), &cut);
+    const QStringList paths = pathsFrom(data, &cut);
     if (paths.isEmpty())
         return;
     // Only Delete puts things in the trash, with the note Restore needs.
@@ -963,6 +1032,8 @@ void FileOps::hoverDrop(const QList<QUrl> &urls, const QString &folder) {
         endHover();
         return;
     }
+    if (m_hoverZip)
+        endHover();
     if (folder != m_hoverFolder || urls != m_hoverUrls) {
         m_hoverUrls = urls;
         m_hoverFolder = folder;
@@ -974,6 +1045,18 @@ void FileOps::hoverDrop(const QList<QUrl> &urls, const QString &folder) {
         m_hoverKeys.start();
         qApp->installEventFilter(this);
     }
+    refreshDropHint();
+}
+
+void FileOps::hoverZipDrop(const QString &token, const QString &folder) {
+    if (!canDropZip(token, folder)) {
+        endHover();
+        return;
+    }
+    if (!m_hoverZip)
+        endHover();
+    m_hoverZip = true;
+    m_hoverFolder = folder;
     refreshDropHint();
 }
 
@@ -989,6 +1072,7 @@ void FileOps::endHover() {
     qApp->removeEventFilter(this);
     m_hoverUrls.clear();
     m_hoverFolder.clear();
+    m_hoverZip = false;
     refreshDropHint();
 }
 
@@ -1002,7 +1086,7 @@ bool FileOps::eventFilter(QObject *watched, QEvent *event) {
 void FileOps::refreshDropHint() {
     QString hint;
     if (!m_hoverFolder.isEmpty()) {
-        const Mode mode = dropMode(QGuiApplication::queryKeyboardModifiers());
+        const Mode mode = m_hoverZip ? Copy : dropMode(QGuiApplication::queryKeyboardModifiers());
         hint = dropHintFor(mode == Drop ? m_hoverUnkeyed : mode == Move ? Moves : Copies, m_hoverFolder);
     }
     if (hint == m_dropHint)
@@ -1300,6 +1384,42 @@ void FileOps::dropClash() {
 }
 
 namespace {
+struct ZipTransferMeter {
+    QElapsedTimer timer;
+    qint64 first = 0;
+
+    QString label(qint64 processed, qint64 total) {
+        processed = qMin(processed, total);
+        if (!timer.isValid() && processed > 0) {
+            first = processed;
+            timer.start();
+        }
+        const QLocale locale;
+        const QString counts = FileOps::tr("%L1% · %2 / %3").arg(processed * 100 / total)
+            .arg(locale.formattedDataSize(processed, 1, QLocale::DataSizeSIFormat),
+                 locale.formattedDataSize(total, 1, QLocale::DataSizeSIFormat));
+
+        const qint64 elapsed = timer.isValid() ? timer.elapsed() : 0;
+        if (elapsed < 800 || processed <= first)
+            return counts + QLatin1Char('\n') + FileOps::tr("Estimating…");
+
+        const double bytesPerSecond = (processed - first) * 1000.0 / elapsed;
+        const QString speed = FileOps::tr("%1/s").arg(locale.formattedDataSize(qint64(bytesPerSecond), 1,
+                                                                             QLocale::DataSizeSIFormat));
+        if (processed >= total)
+            return counts + QLatin1Char('\n') + speed;
+
+        const double seconds = std::ceil((total - processed) / bytesPerSecond);
+        QString remaining;
+        if (seconds < 60)
+            remaining = FileOps::tr("About %Ln s left", "", int(seconds));
+        else if (seconds < std::numeric_limits<int>::max())
+            remaining = FileOps::tr("About %Ln min left", "", int(std::ceil(seconds / 60)));
+
+        return counts + QLatin1Char('\n') + (remaining.isEmpty() ? speed : speed + QStringLiteral(" · ") + remaining);
+    }
+};
+
 // What work hands back from the worker: what it made, what went wrong, and
 // the changes it made, for undo.
 struct Outcome {
@@ -1310,6 +1430,156 @@ struct Outcome {
     // Undoing, how many changes are left that weren't undone.
     qsizetype left = 0;
 };
+}
+
+bool FileOps::editZip(std::shared_ptr<const ZipCatalog> catalog, ZipCatalog::Edit edit,
+                      std::function<void(const std::shared_ptr<const ZipCatalog> &)> updated) {
+    static std::atomic_bool writingZip = false;
+    const QFileInfo archive(catalog->outerPath());
+    QStringList paths = edit.imports;
+    paths << archive.absoluteFilePath();
+    if (edit.imports.size() > ZipCatalog::MaxImports) {
+        emit failed(tr("Add at most %1 files to a ZIP at a time.").arg(ZipCatalog::MaxImports));
+        return false;
+    }
+    if (overlapsActiveWork(paths) || writingZip.exchange(true)) {
+        emit failed(tr("Try again once the work under way is done."));
+        return false;
+    }
+    const auto writeSlot = std::shared_ptr<void>(nullptr, [](void *) { writingZip = false; });
+    if (!idle(Lane::Files))
+        return false;
+    return inBackground(
+        [name = archive.fileName(), meter = ZipTransferMeter{}](const Job &job) mutable {
+            const qint64 total = job.totalBytes.load();
+            if (total <= 0)
+                return tr("Updating %1…").arg(name);
+            const qint64 processed = job.bytes.load();
+            return processed >= total ? tr("Saving ZIP…") : meter.label(processed, total);
+        },
+        [catalog, edit = std::move(edit), writeSlot](Job &job) {
+            return catalog->edit(edit, job.cancelled, job.bytes, job.totalBytes);
+        },
+        [this, archive, updated = std::move(updated), writeSlot](const ZipCatalog::EditResult &result, const Job &job) {
+            using Error = ZipCatalog::EditError;
+            switch (result.error) {
+            case Error::None:
+                updated(result.catalog);
+                emit done(archive.absolutePath(), archive.fileName());
+                break;
+            case Error::Cancelled: sayStopped(job); break;
+            case Error::Conflict: emit failed(tr("A file or folder with that name already exists in the ZIP.")); break;
+            case Error::Changed: emit failed(tr("The ZIP or a source file changed. Try again.")); break;
+            case Error::Limit: emit failed(tr("The updated ZIP would exceed its limits or couldn't be validated.")); break;
+            case Error::Invalid: emit failed(tr("Couldn't update this ZIP. Check the files and available space.")); break;
+            }
+        },
+        Lane::Files, paths);
+}
+
+bool FileOps::copyZipTo(ZipCatalog::CopySelection selection, const QString &folder) {
+    const QString canonical = QFileInfo(folder).canonicalFilePath();
+    const QByteArray destination = QFile::encodeName(canonical);
+    struct stat expected {};
+    if (selection.entries.isEmpty() || !zipCopyFolder(folder) || canonical.isEmpty() || inTrash(canonical)
+        || ::lstat(destination.constData(), &expected) != 0 || !S_ISDIR(expected.st_mode)) {
+        emit failed(tr("Files can't be pasted here."));
+        return false;
+    }
+
+    const QStringList paths{selection.archivePath, canonical};
+    if (overlapsActiveWork(paths)) {
+        emit failed(tr("Try again once the work under way is done."));
+        return false;
+    }
+    if (!idle(Lane::Files))
+        return false;
+
+    const int count = int(selection.entries.size());
+    const QString name = selection.entries.first().path.section(QLatin1Char('/'), -1);
+    return inBackground(
+        [count, name, meter = ZipTransferMeter{}](const Job &job) mutable {
+            const qint64 total = job.totalBytes.load();
+            if (total > 0)
+                return meter.label(job.bytes.load(), total);
+            return count == 1 ? tr("Copying %1…").arg(name)
+                              : counting(job, tr("Copying %L1 of %Ln items…", "", count),
+                                         tr("Copying %Ln items…", "", count));
+        },
+        [selection = std::move(selection), destination, canonical, expected, count](Job &job) {
+            Outcome result;
+            job.total = count;
+            job.totalBytes = selection.totalBytes;
+            if (job.cancelled)
+                return result;
+
+            const auto sameFolder = [&expected](const struct stat &info) {
+                return S_ISDIR(info.st_mode) && info.st_dev == expected.st_dev && info.st_ino == expected.st_ino;
+            };
+            const int fd = ::open(destination.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            auto closeFolder = qScopeGuard([fd] { if (fd >= 0) ::close(fd); });
+            struct stat opened {};
+            if (fd < 0 || ::fstat(fd, &opened) != 0 || !sameFolder(opened)) {
+                result.error = tr("The destination folder changed or couldn't be opened.");
+                return result;
+            }
+
+            // Keep temporary files and final names inside the opened directory even if its path changes
+            const QDir pinned(QStringLiteral("/proc/self/fd/%1").arg(fd));
+            QTemporaryDir staged(pinned.filePath(QStringLiteral(".folio-zip-copy-XXXXXX")));
+            if (!staged.isValid()) {
+                result.error = tr("Couldn't prepare the ZIP copy: %1").arg(staged.errorString());
+                return result;
+            }
+            const bool complete = ZipCatalog::copyMembers(selection, job.cancelled, job.bytes,
+                [&](const ZipCatalog::CopyEntry &entry, const ZipCatalog::CopyWriter &write) {
+                    const QString original = entry.path.section(QLatin1Char('/'), -1);
+                    const QByteArray encoded = QFile::encodeName(original);
+                    if (original.isEmpty() || original == QStringLiteral(".") || original == QStringLiteral("..")
+                        || encoded.contains('\0') || QFile::decodeName(encoded) != original)
+                        return false;
+                    QFile file(staged.filePath(QStringLiteral("item")));
+                    if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly)
+                        || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+                        || !write(file) || !file.flush())
+                        return false;
+                    file.close();
+                    if (file.error() != QFileDevice::NoError)
+                        return false;
+
+                    Step step = identified({true, file.fileName(), {}});
+                    while (!job.cancelled) {
+                        const QString available = freeName(pinned.path(), original);
+                        struct stat named {};
+                        if (::lstat(destination.constData(), &named) != 0 || !sameFolder(named))
+                            return false;
+                        if (renameNoReplace(file.fileName(), pinned.filePath(available))) {
+                            step.path = QDir(canonical).filePath(available);
+                            result.steps << step;
+                            result.made << available;
+                            ++job.done;
+                            return true;
+                        }
+                        if (errno != EEXIST)
+                            return false;
+                    }
+                    return false;
+                });
+            if (!complete && !job.cancelled)
+                result.error = tr("Couldn't finish copying from the ZIP.");
+            return result;
+        },
+        [this, folder, name](const Outcome &result, const Job &job) {
+            if (!result.steps.isEmpty())
+                remember({Copying, name, int(result.made.size()), result.steps});
+            if (!result.made.isEmpty())
+                emit done(folder, result.made.first());
+            if (!result.error.isEmpty())
+                emit failed(result.error);
+            else if (job.cancelled)
+                sayStopped(job);
+        },
+        Lane::Files, paths);
 }
 
 void FileOps::startTransfer(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard,
@@ -1666,7 +1936,7 @@ static QString unpack(const QString &archive, const QString &into, FileOps::Job 
 }
 
 void FileOps::extract(const QStringList &archives) {
-    if (archives.isEmpty() || !idle())
+    if (archives.isEmpty() || m_unpacking || !idle())
         return;
     // Each archive is unpacked into a hidden folder of its own beside it, so
     // what's half made stays out of sight and goes with that folder when
@@ -1686,7 +1956,9 @@ void FileOps::extract(const QStringList &archives) {
     }
     const QString name = QFileInfo(archives.first()).fileName();
     const int count = archives.size();
-    inBackground(
+    // Unpacking can still require an answer before the staged files can be placed
+    m_unpacking = true;
+    const bool started = inBackground(
         [name, count](const Job &job) {
             if (count > 1)
                 return counting(job, tr("Extracting %L1 of %Ln archives…", "", job.total),
@@ -1709,6 +1981,7 @@ void FileOps::extract(const QStringList &archives) {
             return result;
         },
         [this, archives, hidden, name, count](const Outcome &result, const Job &job) {
+            const auto placedOrWaiting = qScopeGuard([this] { m_unpacking = false; });
             if (job.cancelled) {
                 for (const auto &folder : hidden)
                     folder->remove();
@@ -1797,6 +2070,8 @@ void FileOps::extract(const QStringList &archives) {
             emit clashChanged();
         },
         Lane::Files, archives);
+    if (!started)
+        m_unpacking = false;
 }
 
 void FileOps::trash(const QStringList &paths) {

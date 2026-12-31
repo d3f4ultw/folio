@@ -7,7 +7,7 @@ import "Format.js" as Format
 // The large look at one file (Space in Folio, or `folio preview FILE`):
 // pictures at full size, video and audio playing, PDFs to scroll through,
 // text to read. Arrows step through the folder, Enter opens the file in its
-// app, Space or Escape closes.
+// app, Space, Escape or Ctrl+W closes.
 ApplicationWindow {
     id: win
     // Never bigger than the screen it opens on: smaller screens keep a margin
@@ -16,9 +16,10 @@ ApplicationWindow {
     height: Math.min(760, Math.round(Screen.height * 0.85))
     minimumWidth: 480
     minimumHeight: 360
+    flags: Qt.Window | Qt.FramelessWindowHint
     visible: true
     title: previewer.item.name || qsTr("Files")
-    color: theme.darkBackground
+    color: theme.background
 
     Material.theme: theme.light ? Material.Light : Material.Dark
     Material.accent: theme.accent
@@ -33,6 +34,14 @@ ApplicationWindow {
     LayoutMirroring.childrenInherit: true
 
     property bool helpVisible: false
+    readonly property bool maximized: visibility === Window.Maximized
+
+    function toggleMaximized() {
+        if (maximized)
+            showNormal()
+        else
+            showMaximized()
+    }
 
     readonly property bool rtl: Qt.application.layoutDirection === Qt.RightToLeft
     readonly property var item: previewer.item
@@ -42,6 +51,10 @@ ApplicationWindow {
     // Whatever is showing; zooming, scrolling and playback keys go to it when
     // it knows how.
     readonly property var view: external ? externalView.item : inlineView.item
+
+    component HeaderButton: IconButton {
+        implicitWidth: Math.min(Math.round(36 * theme.textScale), Math.floor(headerRow.width / 8))
+    }
 
     function call(name, arg) {
         if (win.view && typeof win.view[name] === "function")
@@ -55,11 +68,12 @@ ApplicationWindow {
     }
 
     Shortcut { sequences: ["Space", "Escape"]; context: Qt.ApplicationShortcut; onActivated: win.helpVisible ? win.helpVisible = false : Qt.quit() }
+    Shortcut { sequences: [StandardKey.Close]; context: Qt.ApplicationShortcut; onActivated: Qt.quit() }
     Shortcut { sequence: "?"; context: Qt.ApplicationShortcut; onActivated: win.helpVisible = !win.helpVisible }
     // The folder's files run right to left when mirrored, so Left is next.
     Shortcut { sequence: "Left"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.rtl ? previewer.next() : previewer.previous() }
     Shortcut { sequence: "Right"; enabled: !win.helpVisible; context: Qt.ApplicationShortcut; onActivated: win.rtl ? previewer.previous() : previewer.next() }
-    Shortcut { objectName: "openShortcut"; sequences: ["Return", "Enter"]; enabled: !win.helpVisible && !win.invalidLink; context: Qt.ApplicationShortcut; onActivated: previewer.open() }
+    Shortcut { objectName: "openShortcut"; sequences: ["Return", "Enter"]; enabled: !win.helpVisible && !win.invalidLink && !previewer.archiveMember; context: Qt.ApplicationShortcut; onActivated: previewer.open() }
     // ↑ and ↓ scroll what's taller than the window (a long text, a zoomed
     // picture, a PDF); anything that fits moves to the item above or below,
     // as the arrows do in the folder.
@@ -112,6 +126,10 @@ ApplicationWindow {
                         Layout.fillWidth: true
                         Layout.minimumWidth: 0
                         spacing: 2
+                        DragHandler {
+                            target: null
+                            onActiveChanged: if (active) win.startSystemMove()
+                        }
                         // Aligned explicitly, so that they're mirrored: left
                         // as they are, a Latin name would stay on the left.
                         FolioText {
@@ -140,7 +158,7 @@ ApplicationWindow {
                         // Hide the counter in very narrow windows at large text
                         // scales so the title and action buttons never collide.
                         visible: previewer.count > 1
-                            && implicitWidth + 4 * openButton.implicitWidth + 5 * headerRow.spacing + 100 <= headerRow.width
+                            && implicitWidth + 6 * openButton.implicitWidth + 7 * headerRow.spacing + 100 <= headerRow.width
                         text: {
                             translator.language
                             return qsTr("%1 of %2").arg(Format.integer(previewer.index + 1))
@@ -151,22 +169,33 @@ ApplicationWindow {
                     }
                     // Mirrored, Next sits left of Previous; each points away
                     // from the other, at the key that does the same.
-                    IconButton {
+                    HeaderButton {
                         glyph: win.rtl ? "forward" : "back"
                         text: qsTr("Previous (%1)").arg(win.rtl ? "→" : "←")
+                        visible: !previewer.archiveMember
                         enabled: previewer.index > 0
                         onClicked: previewer.previous()
                     }
-                    IconButton {
+                    HeaderButton {
                         glyph: win.rtl ? "back" : "forward"
                         text: qsTr("Next (%1)").arg(win.rtl ? "←" : "→")
+                        visible: !previewer.archiveMember
                         enabled: previewer.index + 1 < previewer.count
                         onClicked: previewer.next()
                     }
-                    IconButton { id: openButton; objectName: "openButton"; glyph: "open"; text: qsTr("Open (⏎)"); enabled: !win.invalidLink; onClicked: previewer.open() }
-                    IconButton { glyph: "close"; text: qsTr("Close"); onClicked: Qt.quit() }
+                    HeaderButton { id: openButton; objectName: "openButton"; glyph: "open"; text: qsTr("Open (⏎)"); visible: !previewer.archiveMember; enabled: !win.invalidLink; onClicked: previewer.open() }
+                    HeaderButton {
+                        glyph: "minimize"
+                        text: qsTr("Minimize")
+                        onClicked: win.showMinimized()
+                    }
+                    HeaderButton {
+                        glyph: win.maximized ? "restore-window" : "maximize"
+                        text: win.maximized ? qsTr("Restore window") : qsTr("Maximize")
+                        onClicked: win.toggleMaximized()
+                    }
+                    HeaderButton { glyph: "close"; text: qsTr("Close"); onClicked: Qt.quit() }
                 }
-                Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: Qt.alpha(theme.foreground, 0.12) }
             }
 
             Item {
@@ -181,7 +210,7 @@ ApplicationWindow {
                     sourceComponent: win.viewer === "image" || win.viewer === "animated" ? imageView
                                    : win.viewer === "text" || win.viewer === "markdown" || win.viewer === "archive" ? textView
                                    : win.viewer === "folder" ? folderView
-                                   : otherView
+                                   : previewer.archiveMember ? zipMessageView : otherView
                 }
 
                 // Media and PDFs come from optional Qt modules; if one is
@@ -221,16 +250,20 @@ ApplicationWindow {
             visible: active
             source: "HelpOverlay.qml"
             onLoaded: {
-                item.groups = Qt.binding(() => [{ title: qsTr("Preview"), shortcuts: [
+                item.groups = Qt.binding(() => {
+                    const shortcuts = [
                     [qsTr("Previous / next file"), (win.rtl ? [["→"], ["←"]] : [["←"], ["→"]]).concat([["↑"], ["↓"]])],
-                    [qsTr("Open in its app"), [["⏎"]]],
                     [qsTr("Scroll"), [["↑", "↓"], ["Page Up"], ["Page Down"]]],
                     [qsTr("Zoom in / out"), [["Ctrl", "="], ["Ctrl", "-"]]],
                     [qsTr("Fit to the window"), [["Ctrl", "0"]]],
                     [qsTr("Play or pause"), [["K"]]],
                     [qsTr("Back / ahead 5 seconds"), [["Shift", "←"], ["Shift", "→"]]],
-                    [qsTr("Close"), [["Space"], ["Escape"]]]
-                ]}])
+                    [qsTr("Close"), [["Space"], ["Escape"], ["Ctrl", "W"]]]
+                    ]
+                    if (!previewer.archiveMember)
+                        shortcuts.splice(1, 0, [qsTr("Open in its app"), [["⏎"]]])
+                    return [{ title: qsTr("Preview"), shortcuts: shortcuts }]
+                })
                 item.forceActiveFocus()
             }
         }
@@ -239,6 +272,8 @@ ApplicationWindow {
             function onDismissed() { win.helpVisible = false }
         }
     }
+
+    WindowResizeEdges { targetWindow: win }
 
     // Pictures fit the window (never enlarged past their own size until
     // asked); Ctrl+scroll or Ctrl+= zooms, double-click flips between fit and
@@ -370,6 +405,21 @@ ApplicationWindow {
 
             ScrollBar.vertical: FolioScrollBar { }
             ScrollBar.horizontal: FolioScrollBar { }
+        }
+    }
+
+    Component {
+        id: zipMessageView
+        Item {
+            FolioText {
+                anchors.centerIn: parent
+                width: parent.width - 96
+                horizontalAlignment: Text.AlignHCenter
+                wrapMode: Text.Wrap
+                textFormat: Text.PlainText
+                text: previewer.archivePreviewMessage
+                color: theme.foreground
+            }
         }
     }
 

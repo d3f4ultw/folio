@@ -117,11 +117,11 @@ Rectangle {
     // Transparent: the window draws one bar across the whole top, so the
     // path bars of one or two panes read as part of it.
     color: "transparent"
-    implicitHeight: Math.round(60 * theme.textScale)
+    implicitHeight: Math.round(46 * theme.textScale)
 
     RowLayout {
         anchors.fill: parent
-        anchors.leftMargin: 26
+        anchors.leftMargin: 20
         anchors.rightMargin: 14
         spacing: 4
 
@@ -263,7 +263,7 @@ Rectangle {
                 // right edge by hand when mirrored.
                 x: LayoutMirroring.enabled ? parent.width - width - 4 : 4
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: 10
+                spacing: 7
 
                 Repeater {
                     // Recents, Trash and plugins' views are named in C++, which
@@ -274,18 +274,18 @@ Rectangle {
                         required property var modelData
                         required property int index
                         readonly property bool last: index === backend.crumbs.length - 1
-                        spacing: 10
+                        spacing: 7
                         FolioText {
                             // No separator after / itself: "/ run", not "/ / run".
                             visible: crumb.index > 0 && !(crumb.index === 1 && backend.crumbs[0].name === "/")
                             text: "/"
                             color: Qt.alpha(theme.foreground, 0.35)
-                            size: 14
+                            size: 12
                         }
                         FolioText {
                             text: crumb.modelData.name
                             color: crumb.last || crumbDrop.lit ? theme.brightForeground : crumbMouse.containsMouse ? theme.foreground : theme.secondaryForeground
-                            size: 14
+                            size: 13
                             font.weight: crumb.last ? Font.DemiBold : Font.Normal
                             // Files dropped on a folder up the path land in
                             // it, the way to take something out of the
@@ -296,17 +296,17 @@ Rectangle {
                                 anchors.fill: parent
                                 anchors.margins: -4
                                 z: -1
-                                visible: crumbDrop.lit
+                                visible: crumb.last || crumbDrop.lit
                                 radius: Math.min(4, theme.radius)
-                                color: Qt.alpha(theme.accent, 0.16)
-                                border.width: 1
+                                color: crumbDrop.lit ? Qt.alpha(theme.accent, 0.16) : Qt.alpha(theme.foreground, 0.06)
+                                border.width: crumbDrop.lit ? 1 : 0
                                 border.color: theme.accent
                             }
                             ItemDrop {
                                 id: crumbDrop
                                 objectName: "crumbDrop"
                                 anchors.margins: -4
-                                folder: crumb.last ? "" : crumb.modelData.path
+                                folder: crumb.last || backend.archiveLocation ? "" : crumb.modelData.path
                                 springs: false
                             }
                             MouseArea {
@@ -316,7 +316,14 @@ Rectangle {
                                 hoverEnabled: true
                                 // The folder you're in opens the path for typing, as Ctrl+L does.
                                 cursorShape: crumb.last ? Qt.IBeamCursor : Qt.PointingHandCursor
-                                onClicked: crumb.last ? bar.editPath() : backend.navigate(crumb.modelData.path)
+                                onClicked: {
+                                    if (crumb.last)
+                                        bar.editPath()
+                                    else if (crumb.modelData.archiveId)
+                                        backend.openArchiveItem(crumb.modelData.archiveId)
+                                    else
+                                        backend.navigate(crumb.modelData.path)
+                                }
                             }
                         }
                     }
@@ -335,6 +342,7 @@ Rectangle {
             IconButton {
                 objectName: "backButton"
                 implicitWidth: Math.round(28 * theme.textScale)
+                implicitHeight: Math.round(30 * theme.textScale)
                 glyph: LayoutMirroring.enabled ? "forward" : "back"
                 text: qsTr("Back")
                 enabled: backend.canBack
@@ -346,6 +354,7 @@ Rectangle {
             IconButton {
                 objectName: "forwardButton"
                 implicitWidth: Math.round(28 * theme.textScale)
+                implicitHeight: Math.round(30 * theme.textScale)
                 glyph: LayoutMirroring.enabled ? "back" : "forward"
                 text: qsTr("Forward")
                 enabled: backend.canForward
@@ -362,6 +371,7 @@ Rectangle {
         }
         IconButton {
             visible: bar.closable
+            implicitHeight: Math.round(30 * theme.textScale)
             glyph: "close"
             text: qsTr("Close this pane")
             onClicked: bar.closeRequested()

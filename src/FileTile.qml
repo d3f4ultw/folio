@@ -228,7 +228,7 @@ Item {
             // is built as the drag starts, not again on every change of selection.
             onActiveChanged: if (active && tile.Window.window && tile.Window.window.drags)
                 tile.Window.window.drags.startItem(tile.path, tile.selected, tile.dragImage,
-                    Qt.point(artBox.width / 2, artBox.height / 2), backend.folder)
+                    Qt.point(artBox.width / 2, artBox.height / 2), backend.folder, fileOps)
         }
 
         TapHandler {

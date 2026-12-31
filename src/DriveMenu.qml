@@ -19,7 +19,7 @@ FolioMenu {
     // beside the row.
     function show(row, near, at) {
         drive = row
-        disk = row.path ? fileOps.driveAt(row.path) : ({})
+        disk = row.path && operationContext ? operationContext.driveAt(row.path) : ({})
         openAt(near, at)
         // The first entry is highlighted already, as in the folders' menu.
         currentIndex = 0

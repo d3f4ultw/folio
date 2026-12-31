@@ -5,6 +5,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QIcon>
+#include <QImageReader>
 #include <QQmlApplicationEngine>
 #include <QQmlEngine>
 #include <QQmlContext>
@@ -170,12 +171,33 @@ static void setUp(QGuiApplication &app) {
 // so a file that crashes a decoder only closes this window.
 static int preview(QGuiApplication &app) {
     QStringList args = app.arguments().mid(2);
+    const bool archiveMember = args.value(0) == "--zip-member";
+    QString archiveFingerprint;
+    QString logicalMember;
+    quint64 ordinal = 0;
     bool showHidden = false;
     bool foldersFirst = false;
     bool follow = false;
     bool endOfOptions = false;
     QString sort = "name";
     QString path;
+    if (archiveMember) {
+        if (args.size() != 5)
+            return 1;
+        const auto archive = QByteArray::fromBase64Encoding(args.at(1).toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+        const auto member = QByteArray::fromBase64Encoding(args.at(4).toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+        bool validOrdinal = false;
+        ordinal = args.at(3).toULongLong(&validOrdinal);
+        path = QString::fromUtf8(archive.decoded);
+        if (!archive || !member || !validOrdinal || !QDir::isAbsolutePath(path) || member.decoded.isEmpty())
+            return 1;
+        archiveFingerprint = args.at(2);
+        logicalMember = QString::fromUtf8(member.decoded);
+        args.clear();
+        qputenv("QT_MEDIA_BACKEND", "ffmpeg");
+        qputenv("QT_FFMPEG_PROTOCOL_WHITELIST", "file");
+        QImageReader::setAllocationLimit(64);
+    }
     while (!args.isEmpty()) {
         const QString arg = args.takeFirst();
         if (!endOfOptions) {
@@ -221,7 +243,7 @@ static int preview(QGuiApplication &app) {
         }
         path = QUrl(arg).isLocalFile() ? QUrl(arg).toLocalFile() : arg;
     }
-    if (!Previewer::canPreview(path)) {
+    if (!archiveMember && !Previewer::canPreview(path)) {
         if (!path.isEmpty())
             fprintf(stderr, "folio: no such file: %s\n", qPrintable(path));
         printPreviewUsage(stderr);
@@ -251,10 +273,20 @@ static int preview(QGuiApplication &app) {
     theme.followSystemFont();
     Thumbnails thumbnails;
     Previewer previewer;
-    previewer.start(path, showHidden, sort, foldersFirst);
+    if (archiveMember) {
+        QObject::connect(&previewer, &Previewer::changed, &previewer, [&previewer] {
+            // Streaming uses Qt's custom I/O, so FFmpeg doesn't need any URL protocol
+            if (previewer.archiveVideoDevice())
+                qputenv("QT_FFMPEG_PROTOCOL_WHITELIST", "none");
+        });
+        previewer.startArchiveMember(path, archiveFingerprint, ordinal, logicalMember);
+    } else {
+        previewer.start(path, showHidden, sort, foldersFirst);
+    }
     if (follow)
         previewer.connectToFolio();
 
+    // Destroy the player and its demuxer before the previewer releases its device
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);
     QObject::connect(&translator, &Translator::changed, &previewer, &Previewer::relist);

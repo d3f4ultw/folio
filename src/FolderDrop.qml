@@ -21,8 +21,17 @@ DropArea {
         return !(item && item.isDir)
     }
 
+    function zipToken(drag) {
+        const format = "application/x-folio-zip-copy"
+        if (drag.formats.indexOf(format) < 0 || (typeof chooser !== "undefined" && chooser))
+            return ""
+        return drag.getDataAsString(format)
+    }
     function takes(drag) {
-        return !!drag && overEmptySpace(drag.x, drag.y) && fileOps.canDrop(drag.urls, folder)
+        if (!drag || !overEmptySpace(drag.x, drag.y))
+            return false
+        const token = zipToken(drag)
+        return token ? fileOps.canDropZip(token, folder) : drag.hasUrls && fileOps.canDrop(drag.urls, folder)
     }
 
     // Exclude folder items from hit-testing so Qt leaves this backdrop cleanly
@@ -55,7 +64,7 @@ DropArea {
         function onRowsRemoved() { held.schedule(false) }
     }
 
-    keys: ["text/uri-list"]
+    keys: ["text/uri-list", "application/x-folio-zip-copy"]
     // What a drop here would do is said in the window while it's held
     // here: copy or move, as Ctrl and Shift choose.
     property string hovering: ""
@@ -75,7 +84,9 @@ DropArea {
             if (hovering.length > 0 && hovering !== folder)
                 fileOps.leaveDrop(hovering)
             hovering = folder
-            fileOps.hoverDrop(drag.urls, folder)
+            const token = zipToken(drag)
+            if (token) fileOps.hoverZipDrop(token, folder)
+            else fileOps.hoverDrop(drag.urls, folder)
         }
     }
     onEntered: (drag) => hover(drag, true)
@@ -91,6 +102,12 @@ DropArea {
         unhover()
         if (!takes(drop))
             return
+        const token = zipToken(drop)
+        if (token) {
+            if (fileOps.dropZip(token, folder)) drop.accept(Qt.CopyAction)
+            else drop.accepted = false
+            return
+        }
         const action = fileOps.dropInto(drop.urls, folder)
         if (action === Qt.IgnoreAction) {
             drop.accepted = false

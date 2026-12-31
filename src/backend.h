@@ -24,6 +24,8 @@ class Backend : public QObject {
     Q_PROPERTY(FolderModel *folder READ folder CONSTANT)
     Q_PROPERTY(Mounter *mounter READ mounter CONSTANT)
     Q_PROPERTY(QString path READ path NOTIFY pathChanged)
+    Q_PROPERTY(bool archiveLocation READ archiveLocation NOTIFY pathChanged)
+    Q_PROPERTY(bool archiveLoading READ archiveLoading NOTIFY archiveLoadingChanged)
     // What the place is called: changes with the path, and with a plugin's
     // labels (a poll, a language switch) while its view is shown.
     Q_PROPERTY(QString title READ title NOTIFY placeChanged)
@@ -80,6 +82,9 @@ public:
     Q_INVOKABLE QString sortOf(const QString &path) const { return sortFor(path); }
     Mounter *mounter() { return &m_mounter; }
     QString path() const { return m_folder.path(); }
+    bool archiveLocation() const { return bool(m_zip); }
+    bool archiveLoading() const { return bool(m_cancelZip); }
+    Q_INVOKABLE QString localStartPath() const;
     QString title() const;
     QVariantList crumbs() const;
     int sortsRevision() const { return m_sortsRevision; }
@@ -93,6 +98,16 @@ public:
 
     Q_INVOKABLE void navigate(const QString &path, bool selectFirst = true);
     Q_INVOKABLE void open(const QString &path);
+    Q_INVOKABLE bool canExploreZip(const QString &path) const;
+    Q_INVOKABLE void exploreZip(const QString &path);
+    Q_INVOKABLE void openArchiveItem(const QString &id);
+    Q_INVOKABLE void copyZipFiles(const QString &id);
+    Q_INVOKABLE void pasteIntoZip();
+    Q_INVOKABLE bool canDropIntoZip(const QList<QUrl> &urls, const QString &targetId) const;
+    Q_INVOKABLE bool dropIntoZip(const QList<QUrl> &urls, const QString &targetId);
+    Q_INVOKABLE QStringList zipDeleteIds(const QString &id) const;
+    Q_INVOKABLE void deleteZipEntries(const QStringList &ids);
+    Q_INVOKABLE QString zipDragToken(const QString &id, bool selected);
     Q_INVOKABLE void goUp();
     Q_INVOKABLE void back();
     Q_INVOKABLE void forward();
@@ -178,6 +193,7 @@ public:
 signals:
     void sortsChanged();
     void pathChanged();
+    void archiveLoadingChanged();
     void placeChanged();
     void messageChanged();
     void noticeChanged();
@@ -200,12 +216,25 @@ signals:
 
 private:
     enum class Arrival { First, Unselected, Picked, LeftBehind };
+    struct Location {
+        QString path;
+        QString member;
+        std::optional<ZipCatalog::Fingerprint> archive;
+        int memberIndex = 0;
+    };
 
     static QString gvfsRoot();
     QString trashPath() const;
     // False when `path` isn't a folder (any more), which is said in the
     // window and leaves everything as it was.
     bool go(const QString &path, bool record, Arrival arrival = Arrival::First, const QString &selection = {});
+    void visitHistory(int index, bool backwards);
+    void loadArchive(const QString &path, int historyIndex = -1);
+    void commitArchive(std::shared_ptr<const ZipCatalog> catalog, int node, int historyIndex = -1,
+                       const QString &selection = {});
+    void cancelArchiveLoad();
+    void leaveArchive();
+    void archiveChanged();
     void setMessage(const QString &message);
     void setBusy(const QString &busy);
     // Opening a plugin's item: a folder, a mount or a command.
@@ -231,8 +260,14 @@ private:
 
     QString m_home;
     FolderModel m_folder;
-    QStringList m_history;
+    QList<Location> m_history;
     int m_index = -1;
+    std::shared_ptr<const ZipCatalog> m_zip;
+    std::function<void()> m_cancelZip;
+    quint64 m_zipRequest = 0;
+    int m_zipDirectory = 0;
+    QString m_zipSort = QStringLiteral("name");
+    std::optional<bool> m_zipFoldersFirst;
     QString m_message;
     QString m_notice;
     QTimer m_noticeTimer;
@@ -254,6 +289,17 @@ private:
     QList<std::pair<int, QString>> m_runs;
     int m_lastRun = 0;
     QProcess m_preview;
+    QStringList m_pendingZipPreview;
+    int zipEditDirectory(const QString &id) const;
+    bool importIntoZip(const QStringList &paths, const QString &id);
+    static void editedZip(Backend *origin, const std::shared_ptr<const ZipCatalog> &previous,
+                          const std::shared_ptr<const ZipCatalog> &updated);
+    void refreshEditedZip(const ZipCatalog &previous, const std::shared_ptr<const ZipCatalog> &updated,
+                          const QHash<QString, int> &directories);
+    ZipCatalog::CopySelection zipSelection(const QString &id, bool selected);
+    void startZipPreview();
+    void closeZipPreview();
+    bool m_zipPreview = false;
     // Set while Folio closes the preview itself, which isn't a crash.
     bool m_closingPreview = false;
     QString m_previewed;

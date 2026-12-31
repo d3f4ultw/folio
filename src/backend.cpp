@@ -65,6 +65,14 @@ Backend::Backend(const QString &home, QObject *parent)
         // ends it with SIGTERM, which QProcess also reports as a crash.
         if (status == QProcess::CrashExit && !m_closingPreview)
             setMessage(tr("The preview closed unexpectedly on %1.").arg(QFileInfo(m_previewed).fileName()));
+        m_zipPreview = false;
+        startZipPreview();
+    });
+    connect(&m_preview, &QProcess::errorOccurred, this, [this](QProcess::ProcessError error) {
+        if (m_zipPreview && error == QProcess::FailedToStart) {
+            m_zipPreview = false;
+            setMessage(tr("Couldn't start the ZIP preview."));
+        }
     });
 }
 
@@ -103,6 +111,9 @@ static QString driveRoot(const QString &path) {
 }
 
 QString Backend::title() const {
+    if (m_zip)
+        return FolderModel::archiveLabel(m_zipDirectory == 0 ? QFileInfo(m_zip->outerPath()).fileName()
+                                                             : m_zip->nodes().at(m_zipDirectory).name);
     const QString p = path();
     if (p == FolderModel::recentPath())
         return tr("Recents");
@@ -125,6 +136,17 @@ QVariantList Backend::crumbs() const {
     // Breadcrumbs start at the nearest root that means something to a person:
     // ~ for home, another machine's name for its mount, a drive's name for
     // a drive, / otherwise.
+    if (m_zip) {
+        QVariantList result;
+        for (int node = m_zipDirectory; node >= 0; node = m_zip->nodes().at(node).parent) {
+            const QString name = node == 0 ? QFileInfo(m_zip->outerPath()).fileName() : m_zip->nodes().at(node).name;
+            result.prepend(QVariantMap{{"name", FolderModel::archiveLabel(name)}, {"archiveId", FolderModel::archiveId(*m_zip, node)}});
+        }
+        const QString parent = QFileInfo(m_zip->outerPath()).absolutePath();
+        result.prepend(QVariantMap{{"name", QFileInfo(parent).fileName().isEmpty() ? parent : QFileInfo(parent).fileName()},
+                                   {"path", parent}});
+        return result;
+    }
     const QString p = path();
     if (p == FolderModel::recentPath())
         return {QVariantMap{{"name", tr("Recents")}, {"path", p}}};
@@ -301,7 +323,9 @@ void Backend::chooseSort(const QString &sort) {
     if (!FolderModel::sortModes().contains(sort))
         return;
     m_folder.setSortMode(sort);
-    if (!path().isEmpty())
+    if (m_zip)
+        m_zipSort = sort;
+    else if (!path().isEmpty())
         rememberSort(path(), sort);
     ++m_sortsRevision;
     emit sortsChanged();
@@ -309,8 +333,8 @@ void Backend::chooseSort(const QString &sort) {
 
 void Backend::syncFoldersFirst(bool foldersFirst, Backend *skip) {
     for (Backend *b : liveBackends()) {
-        const bool notifyPreview = b->previewing() && b->m_folder.foldersFirst() != foldersFirst;
-        if (b != skip)
+        const bool notifyPreview = b->previewing() && !b->m_zipPreview && b->m_folder.foldersFirst() != foldersFirst;
+        if (b != skip && !(b->m_zip && b->m_zipFoldersFirst.has_value()))
             b->m_folder.setFoldersFirst(foldersFirst);
         if (notifyPreview)
             b->m_preview.write(foldersFirst ? "folders-first 1\n" : "folders-first 0\n");
@@ -318,6 +342,11 @@ void Backend::syncFoldersFirst(bool foldersFirst, Backend *skip) {
 }
 
 void Backend::setFoldersFirst(bool foldersFirst) {
+    if (m_zip) {
+        m_zipFoldersFirst = foldersFirst;
+        m_folder.setFoldersFirst(foldersFirst);
+        return;
+    }
     updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &, bool &stored) {
         stored = foldersFirst;
         settings.setValue("foldersFirst", foldersFirst);
@@ -330,6 +359,7 @@ void Backend::navigate(const QString &path, bool selectFirst) {
 }
 
 bool Backend::go(const QString &path, bool record, Arrival arrival, const QString &selection) {
+    cancelArchiveLoad();
     const QString clean = FolderModel::isView(path) ? path : QDir::cleanPath(path);
     // The trash folder only exists once something has been trashed; the
     // spec lets anyone create it, so Trash always opens.
@@ -349,10 +379,10 @@ bool Backend::go(const QString &path, bool record, Arrival arrival, const QStrin
     // Moving on clears any stale problem banner from the folder left behind.
     setMessage({});
     if (record) {
-        if (m_index >= 0 && m_history.value(m_index) == clean)
+        if (!m_zip && m_index >= 0 && m_history.at(m_index).path == clean && !m_history.at(m_index).archive)
             return true;
         m_history = m_history.mid(0, m_index + 1);
-        m_history << clean;
+        m_history.append(Location{clean, {}, {}});
         m_index = m_history.size() - 1;
         emit historyChanged();
     }
@@ -370,7 +400,8 @@ bool Backend::go(const QString &path, bool record, Arrival arrival, const QStrin
         }
     });
     const bool ff = foldersFirstDefault();
-    const bool previewChanged = previewing() && m_folder.foldersFirst() != ff;
+    const bool previewChanged = previewing() && !m_zipPreview && m_folder.foldersFirst() != ff;
+    leaveArchive();
     m_folder.setPath(clean, sortFor(clean), ff);
     if (previewChanged)
         m_preview.write(ff ? "folders-first 1\n" : "folders-first 0\n");
@@ -391,11 +422,13 @@ void Backend::keepWorkingDirectory() {
 
 void Backend::moveWorkingDirectory() {
     const QString p = path();
-    if (!FolderModel::isView(p) && !p.startsWith(gvfsRoot() + "/"))
+    if (!m_zip && !p.isEmpty() && !FolderModel::isView(p) && !p.startsWith(gvfsRoot() + "/"))
         QDir::setCurrent(p);
 }
 
 void Backend::open(const QString &path) {
+    if (m_zip || path.isEmpty())
+        return;
     if (path.startsWith("plugin:") && !FolderModel::isView(path)) {
         openItem(path);
         return;
@@ -413,10 +446,13 @@ void Backend::open(const QString &path) {
         emit chosen(path);
         return;
     }
-    // An archive is unpacked beside itself, as Extract does, rather than
-    // opened in an archive app; not one in any drive's trash, which is
-    // restored first.
-    if (m_fileOps && m_fileOps->canExtract({path}) && !m_fileOps->inTrash(path)) {
+    if (path.endsWith(QStringLiteral(".zip"), Qt::CaseInsensitive)) {
+        const QString absolutePath = info.absoluteFilePath();
+        if (canExploreZip(absolutePath)) {
+            loadArchive(QDir::cleanPath(absolutePath));
+            return;
+        }
+    } else if (m_fileOps && m_fileOps->canExtract({path}) && !m_fileOps->inTrash(path)) {
         m_fileOps->extract({path});
         return;
     }
@@ -427,6 +463,20 @@ void Backend::open(const QString &path) {
 }
 
 void Backend::goUp() {
+    if (m_zip) {
+        cancelArchiveLoad();
+        if (m_zipDirectory == 0) {
+            const QFileInfo outer(m_zip->outerPath());
+            go(outer.absolutePath(), true, Arrival::LeftBehind, outer.fileName());
+        } else {
+            const int parent = m_zip->nodes().at(m_zipDirectory).parent;
+            if (m_zip->matchesCurrentFile())
+                commitArchive(m_zip, parent, -1, FolderModel::archiveId(*m_zip, m_zipDirectory));
+            else
+                archiveChanged();
+        }
+        return;
+    }
     // Recents, plugins' views and the trash are places of their own:
     // nothing above them.
     if (FolderModel::isView(path()) || path() == trashPath())
@@ -442,21 +492,32 @@ void Backend::goUp() {
 // A folder in the history that's gone (deleted, or on a machine that went
 // away) is said in the window, and the history stays on the folder shown.
 void Backend::back() {
-    if (!canBack())
-        return;
-    --m_index;
-    if (!go(m_history.at(m_index), false, Arrival::LeftBehind, QFileInfo(path()).fileName()))
-        ++m_index;
-    else
-        emit historyChanged();
+    if (canBack())
+        visitHistory(m_index - 1, true);
 }
 
 void Backend::forward() {
-    if (!canForward())
+    if (canForward())
+        visitHistory(m_index + 1, false);
+}
+
+void Backend::visitHistory(int index, bool backwards) {
+    const Location location = m_history.at(index);
+    if (location.archive) {
+        loadArchive(location.path, index);
         return;
-    ++m_index;
-    if (!go(m_history.at(m_index), false))
-        --m_index;
+    }
+    const int previous = m_index;
+    m_index = index;
+    QString selection;
+    if (backwards) {
+        if (m_zip && QFileInfo(m_zip->outerPath()).absolutePath() == location.path)
+            selection = QFileInfo(m_zip->outerPath()).fileName();
+        else if (!m_zip)
+            selection = QFileInfo(path()).fileName();
+    }
+    if (!go(location.path, false, backwards ? Arrival::LeftBehind : Arrival::First, selection))
+        m_index = previous;
     else
         emit historyChanged();
 }
@@ -579,7 +640,7 @@ QString Backend::serverAddress(const QString &text, QString *problem) {
 }
 
 void Backend::perform(const QString &plugin, const QString &action, const QStringList &paths, const QString &target) {
-    if (!m_plugins)
+    if (!m_plugins || m_zip)
         return;
     const int run = ++m_lastRun;
     QPointer<Backend> self(this);
@@ -662,6 +723,8 @@ void Backend::setDescribing(bool describing) {
 }
 
 void Backend::describe(const QVariantMap &item, bool inTrash) {
+    if (m_zip)
+        return;
     const QString path = item.value("path").toString();
     const QString kind = item.value("kind").toString();
     const QString mime = item.value("mime").toString();
@@ -817,8 +880,7 @@ void Backend::describe(const QVariantMap &item, bool inTrash) {
         }
         if (invalidLink)
             return read;
-        // Whether opening this item unpacks it (matching Backend::open()):
-        // a regular file whose name is an extractable archive and not in any trash.
+        // Whether the preview can offer extraction for this regular archive
         if (haveStat && S_ISREG(stx.stx_mode) && !inTrash
             && FileOps::isExtractableName(path) && !FileOps::inTrash(path)) {
             read.insert("extractable", true);
@@ -896,6 +958,8 @@ bool Backend::askPlugins() {
 }
 
 Backend::~Backend() {
+    cancelArchiveLoad();
+    leaveArchive();
     liveBackends().removeOne(this);
     // Cancel any queued details reads, archive listings, or plugin details
     // commands before they start work for a window that is going away.
@@ -914,6 +978,8 @@ QString Backend::trashPath() const {
 }
 
 QString Backend::typedPath() const {
+    if (m_zip)
+        return QFileInfo(m_zip->outerPath()).absolutePath() + '/';
     const QString p = path();
     if (p == m_home)
         return "~/";
@@ -998,10 +1064,13 @@ QString Backend::completePath(const QString &text) const {
 void Backend::newWindow() {
     if (m_choosing)
         return;
-    emit newWindowRequested(FolderModel::isView(path()) ? m_home : path());
+    emit newWindowRequested(m_zip ? QFileInfo(m_zip->outerPath()).absolutePath()
+                                  : (FolderModel::isView(path()) ? m_home : path()));
 }
 
 void Backend::togglePreview(const QString &path) {
+    if (m_zip)
+        return;
     if (previewing()) {
         m_closingPreview = true;
         m_preview.terminate();
@@ -1022,7 +1091,7 @@ void Backend::togglePreview(const QString &path) {
 }
 
 void Backend::followSelection(const QString &path) {
-    if (!previewing() || path.isEmpty() || path == m_previewed)
+    if (m_zip || !previewing() || path.isEmpty() || path == m_previewed)
         return;
     m_previewed = path;
     m_preview.write(path.toUtf8() + '\n');

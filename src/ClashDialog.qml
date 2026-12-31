@@ -22,8 +22,10 @@ FolioDialog {
     function reset() {
         forAll.checked = false
         if (visible)
-            keepBoth.forceActiveFocus()
+            focusPrompt()
     }
+
+    function focusPrompt() { keepBoth.forceActiveFocus() }
 
     onClashChanged: if (visible && clash.name) keepBoth.forceActiveFocus()
     onVisibleChanged: reset()

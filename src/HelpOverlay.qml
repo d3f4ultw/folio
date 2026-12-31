@@ -9,6 +9,7 @@ import QtQuick.Controls
 Rectangle {
     id: overlay
 
+    property bool choosing: false
     signal dismissed()
 
     color: Qt.rgba(0, 0, 0, 0.55)
@@ -85,7 +86,11 @@ Rectangle {
         { title: qsTr("Window"), shortcuts: [
             [qsTr("New window"), [["Ctrl", "N"]]],
             [qsTr("Split into two panes"), [["Ctrl", "Alt", "N"]]],
-            [qsTr("Close the right pane"), [["Ctrl", "W"]]],
+            ...(overlay.choosing ? [] : [
+                [qsTr("New tab"), [["Ctrl", "T"]]],
+                [qsTr("Close tab"), [["Ctrl", "W"]]]
+            ]),
+            [qsTr("Close the right pane"), [overlay.choosing ? ["Ctrl", "W"] : ["Ctrl", "Shift", "W"]]],
             [qsTr("Unpin from the sidebar"), [["Delete"]]],
             [qsTr("Show these shortcuts"), [["?"]]]
         ]}

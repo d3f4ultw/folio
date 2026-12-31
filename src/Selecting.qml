@@ -20,9 +20,15 @@ QtObject {
     // above it (a folder opening in the list's tree): it can be on the
     // other side of them from the cursor.
     property string anchorPath: ""
+    function itemKey(row) {
+        if (row < 0)
+            return ""
+        const item = backend.folder.get(row)
+        return item.archiveId || item.path || ""
+    }
     function setAnchor(row) {
         anchor = row
-        anchorPath = row >= 0 ? (backend.folder.get(row).path || "") : ""
+        anchorPath = itemKey(row)
     }
     // Set while the cursor is moved on purpose, so moving it doesn't also
     // reset the selection.
@@ -40,14 +46,14 @@ QtObject {
     // cursor: that isn't a move, and leaves the selection alone.
     property string cursorPath: ""
     function placed() {
-        cursorPath = view.currentIndex >= 0 ? (backend.folder.get(view.currentIndex).path || "") : ""
+        cursorPath = itemKey(view.currentIndex)
     }
 
     // The cursor moved by the keyboard (or the view itself).
     function cursorMoved() {
         if (quiet)
             return
-        const path = view.currentIndex >= 0 ? (backend.folder.get(view.currentIndex).path || "") : ""
+        const path = itemKey(view.currentIndex)
         if (path.length > 0 && path === cursorPath) {
             // Still on its item: the anchor stays on its own item too.
             if (anchorPath.length > 0)
