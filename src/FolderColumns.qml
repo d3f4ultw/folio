@@ -27,7 +27,7 @@ FocusScope {
         return Math.min(preferred, Math.max(minReadable, Math.floor(flick.width)))
     }
     readonly property int columnStep: columnWidth + 1
-    onColumnStepChanged: Qt.callLater(view.revealEnd, true)
+    onColumnStepChanged: deferredReveal.restart()
     readonly property int rowHeight: Math.round(32 * zoom * theme.textScale)
     function keepCurrentInView() {
         if (here.currentIndex >= 0) {
@@ -96,6 +96,7 @@ FocusScope {
 
     // Every column has a menu: on an item there, or on the column's folder.
     signal contextMenu(var item, string folder, point at)
+    signal openTabRequested(string path)
 
     readonly property var crumbs: backend.crumbs
 
@@ -283,7 +284,13 @@ FocusScope {
     }
     function revealEnd(forceLayout) { reveal(true, forceLayout) }
     function revealIfNeeded() { reveal(false, true) }
-    LayoutMirroring.onEnabledChanged: Qt.callLater(view.revealEnd, true)
+    // A queued reveal must be canceled when this view is unloaded
+    Timer {
+        id: deferredReveal
+        interval: 0
+        onTriggered: view.revealEnd(true)
+    }
+    LayoutMirroring.onEnabledChanged: deferredReveal.restart()
     function enter() {
         if (view.selected.isDir && (insideFolder.loading || insideFolder.count > 0 || insideFolder.error.length > 0))
             backend.navigate(view.selected.path)
@@ -540,6 +547,7 @@ FocusScope {
                             trail: name === ancestor.next
                             onClicked: (modifiers) => view.pickItem(path, modifiers, tapScenePosition)
                             onActivated: backend.open(path)
+                            onMiddleClicked: view.openTabRequested(path)
                         }
                     }
                     Separator { }
@@ -597,6 +605,7 @@ FocusScope {
                         here.forceActiveFocus()
                     }
                     onActivated: backend.open(path)
+                    onMiddleClicked: view.openTabRequested(path)
                 }
 
                 ColumnEmpty {
@@ -650,6 +659,7 @@ FocusScope {
                     current: selected
                     onClicked: (modifiers) => view.pickItem(path, modifiers, tapScenePosition)
                     onActivated: backend.open(path)
+                    onMiddleClicked: view.openTabRequested(path)
                 }
 
                 ColumnEmpty {

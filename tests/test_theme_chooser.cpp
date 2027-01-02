@@ -2502,7 +2502,10 @@ private slots:
                     signal releasing(string root)
                     signal drivesChanged()
                     signal jobFinished()
+                    signal modesChanged(var paths)
                     function inTrash() { return trashFlag }
+                    function appsFor() { return [] }
+                    function defaultAppName() { return "" }
                     function isCut() { return false }
                     function cancel() {}
                     function trashCount() { return 1 }

@@ -138,6 +138,7 @@ FileListView {
 
     // Right-click on an item (selecting it) or on empty space.
     signal contextMenu(var item, string folder, point at)
+    signal openTabRequested(string path)
     TapHandler {
         acceptedButtons: Qt.RightButton
         onTapped: (point) => list.contextMenu(selecting.menuAt(point), backend.path, point.scenePosition)
@@ -166,5 +167,6 @@ FileListView {
         onToggled: { list.forceActiveFocus(); backend.folder.setExpanded(index, !expanded) }
         onClicked: (modifiers) => { selecting.click(index, modifiers); list.forceActiveFocus() }
         onActivated: model.archiveId ? backend.openArchiveItem(model.archiveId) : backend.open(path)
+        onMiddleClicked: list.openTabRequested(path)
     }
 }

@@ -912,6 +912,241 @@ private slots:
         QTRY_VERIFY(!f.window);
     }
 
+    void navigationTabsReorderByDragging()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1000, 620), 0);
+        QVERIFY(f.ready);
+        auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().size(), 2);
+        QObject *first = tabs().at(0).value<QObject *>();
+        QObject *second = tabs().at(1).value<QObject *>();
+        auto *strip = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->metaObject()->indexOfMethod("focusTabs()") >= 0;
+        });
+        QVERIFY(strip && first && second);
+        auto tabFor = [&](QObject *pane) {
+            return findVisibleItem(strip, [&](QQuickItem *item) {
+                return item->property("selected").isValid() && item->property("modelData").value<QObject *>() == pane;
+            });
+        };
+        auto *source = tabFor(first);
+        auto *target = tabFor(second);
+        QVERIFY(source && target);
+        QTRY_VERIFY(target->mapToScene(QPointF()).x() > source->mapToScene(QPointF()).x() + source->width() / 2);
+        const qreal targetX = target->mapToScene(QPointF()).x();
+        const QPoint start = source->mapToScene(QPointF(source->width() / 3, source->height() / 2)).toPoint();
+        const QPoint end = target->mapToScene(QPointF(target->width() * 0.75, target->height() / 2)).toPoint();
+        auto *preview = strip->findChild<QQuickItem *>(QStringLiteral("draggedTabPreview"));
+        QVERIFY(preview);
+        QVERIFY(!preview->isVisible());
+        QTest::mousePress(f.window, Qt::LeftButton, Qt::NoModifier, start);
+        QTest::mouseMove(f.window, start + QPoint(20, 0), 20);
+        QTRY_VERIFY(preview->isVisible());
+        const qreal initialPreviewX = preview->x();
+        QTest::mouseMove(f.window, end, 20);
+        QTRY_VERIFY(preview->x() > initialPreviewX);
+        QTRY_VERIFY(target->mapToScene(QPointF()).x() < targetX - target->width() / 2);
+        QCOMPARE(tabs().at(0).value<QObject *>(), first);
+        QCOMPARE(tabs().at(1).value<QObject *>(), second);
+        QTest::mouseRelease(f.window, Qt::LeftButton, Qt::NoModifier, end);
+        QTRY_VERIFY(!preview->isVisible());
+        QTRY_COMPARE(tabs().at(0).value<QObject *>(), second);
+        QCOMPARE(tabs().at(1).value<QObject *>(), first);
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), second);
+
+        source = tabFor(first);
+        target = tabFor(second);
+        QVERIFY(source && target);
+        const qreal reverseTargetX = target->mapToScene(QPointF()).x();
+        const QPoint reverseStart = source->mapToScene(QPointF(source->width() / 3, source->height() / 2)).toPoint();
+        const QPoint reverseEnd = target->mapToScene(QPointF(target->width() / 4, target->height() / 2)).toPoint();
+        QTest::mousePress(f.window, Qt::LeftButton, Qt::NoModifier, reverseStart);
+        QTest::mouseMove(f.window, reverseStart - QPoint(20, 0), 20);
+        QTest::mouseMove(f.window, reverseEnd, 20);
+        QTRY_VERIFY(target->mapToScene(QPointF()).x() > reverseTargetX + target->width() / 2);
+        QCOMPARE(tabs().at(0).value<QObject *>(), second);
+        QCOMPARE(tabs().at(1).value<QObject *>(), first);
+        QTest::mouseRelease(f.window, Qt::LeftButton, Qt::NoModifier, reverseEnd);
+        QTRY_COMPARE(tabs().at(0).value<QObject *>(), first);
+        QCOMPARE(tabs().at(1).value<QObject *>(), second);
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), second);
+        QCOMPARE(tabs().size(), 2);
+        source = tabFor(first);
+        target = tabFor(second);
+        QVERIFY(source && target);
+        const qreal cancelTargetX = target->mapToScene(QPointF()).x();
+        const QPoint cancelStart = source->mapToScene(QPointF(source->width() / 3, source->height() / 2)).toPoint();
+        const QPoint cancelOver = target->mapToScene(QPointF(target->width() * 0.75, target->height() / 2)).toPoint();
+        const QPoint outside = cancelOver + QPoint(0, 100);
+        QTest::mousePress(f.window, Qt::LeftButton, Qt::NoModifier, cancelStart);
+        QTest::mouseMove(f.window, cancelStart + QPoint(20, 0), 20);
+        QTest::mouseMove(f.window, cancelOver, 20);
+        QTRY_VERIFY(target->mapToScene(QPointF()).x() < cancelTargetX - target->width() / 2);
+        QTest::mouseMove(f.window, outside, 20);
+        QTest::mouseRelease(f.window, Qt::LeftButton, Qt::NoModifier, outside);
+        QTRY_VERIFY(qAbs(target->mapToScene(QPointF()).x() - cancelTargetX) < 1.0);
+        QCOMPARE(tabs().at(0).value<QObject *>(), first);
+        QCOMPARE(tabs().at(1).value<QObject *>(), second);
+        source = tabFor(first);
+        QVERIFY(source);
+        QTest::mouseClick(f.window, Qt::LeftButton, Qt::NoModifier,
+                          source->mapToScene(QPointF(source->width() / 3, source->height() / 2)).toPoint());
+        QTRY_COMPARE(f.window->property("activePane").value<QObject *>(), first);
+    }
+
+    void navigationTabDraggingShiftsMultipleNeighbors()
+    {
+        QTemporaryDir home;
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 620), 0);
+        QVERIFY(f.ready);
+        auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().size(), 2);
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().size(), 3);
+        QObject *first = tabs().at(0).value<QObject *>();
+        QObject *second = tabs().at(1).value<QObject *>();
+        QObject *third = tabs().at(2).value<QObject *>();
+        auto *strip = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->metaObject()->indexOfMethod("focusTabs()") >= 0;
+        });
+        QVERIFY(strip);
+        auto tabFor = [&](QObject *pane) {
+            return findVisibleItem(strip, [&](QQuickItem *item) {
+                return item->property("selected").isValid() && item->property("modelData").value<QObject *>() == pane;
+            });
+        };
+        auto *source = tabFor(first);
+        auto *middle = tabFor(second);
+        auto *last = tabFor(third);
+        QVERIFY(source && middle && last);
+        const qreal middleX = middle->mapToScene(QPointF()).x();
+        const qreal lastX = last->mapToScene(QPointF()).x();
+        const QPoint start = source->mapToScene(QPointF(source->width() / 3, source->height() / 2)).toPoint();
+        const QPoint overMiddle = middle->mapToScene(QPointF(middle->width() * 0.75, middle->height() / 2)).toPoint();
+        const QPoint overLast = last->mapToScene(QPointF(last->width() * 0.75, last->height() / 2)).toPoint();
+        QTest::mousePress(f.window, Qt::LeftButton, Qt::NoModifier, start);
+        QTest::mouseMove(f.window, start + QPoint(20, 0), 20);
+        QTest::mouseMove(f.window, overLast, 20);
+        QTRY_VERIFY(middle->mapToScene(QPointF()).x() < middleX - middle->width() / 2);
+        QTRY_VERIFY(last->mapToScene(QPointF()).x() < lastX - last->width() / 2);
+        QCOMPARE(tabs().at(0).value<QObject *>(), first);
+        QTest::mouseMove(f.window, overMiddle, 20);
+        QTRY_VERIFY(qAbs(last->mapToScene(QPointF()).x() - lastX) < 1.0);
+        QVERIFY(middle->mapToScene(QPointF()).x() < middleX - middle->width() / 2);
+        QTest::mouseRelease(f.window, Qt::LeftButton, Qt::NoModifier, overMiddle);
+        QTRY_COMPARE(tabs().at(0).value<QObject *>(), second);
+        QCOMPARE(tabs().at(1).value<QObject *>(), first);
+        QCOMPARE(tabs().at(2).value<QObject *>(), third);
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), third);
+    }
+
+    void navigationTabDraggingShiftsNeighborsInRtl()
+    {
+        const auto originalDirection = QGuiApplication::layoutDirection();
+        const auto restore = qScopeGuard([originalDirection] { QGuiApplication::setLayoutDirection(originalDirection); });
+        QGuiApplication::setLayoutDirection(Qt::RightToLeft);
+        QTemporaryDir home;
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1000, 620), 0);
+        QVERIFY(f.ready);
+        auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        QTRY_COMPARE(tabs().size(), 2);
+        QObject *first = tabs().at(0).value<QObject *>();
+        QObject *second = tabs().at(1).value<QObject *>();
+        auto *strip = findVisibleItem(f.window->contentItem(), [](QQuickItem *item) {
+            return item->metaObject()->indexOfMethod("focusTabs()") >= 0;
+        });
+        QVERIFY(strip);
+        auto tabFor = [&](QObject *pane) {
+            return findVisibleItem(strip, [&](QQuickItem *item) {
+                return item->property("selected").isValid() && item->property("modelData").value<QObject *>() == pane;
+            });
+        };
+        auto *source = tabFor(first);
+        auto *target = tabFor(second);
+        QVERIFY(source && target);
+        const qreal targetX = target->mapToScene(QPointF()).x();
+        const QPoint start = source->mapToScene(QPointF(source->width() / 3, source->height() / 2)).toPoint();
+        const QPoint end = target->mapToScene(QPointF(target->width() / 4, target->height() / 2)).toPoint();
+        QTest::mousePress(f.window, Qt::LeftButton, Qt::NoModifier, start);
+        QTest::mouseMove(f.window, start - QPoint(20, 0), 20);
+        QTest::mouseMove(f.window, end, 20);
+        QTRY_VERIFY(target->mapToScene(QPointF()).x() > targetX + target->width() / 2);
+        QCOMPARE(tabs().at(0).value<QObject *>(), first);
+        QTest::mouseRelease(f.window, Qt::LeftButton, Qt::NoModifier, end);
+        QTRY_COMPARE(tabs().at(0).value<QObject *>(), second);
+        QCOMPARE(tabs().at(1).value<QObject *>(), first);
+        QCOMPARE(f.window->property("activePane").value<QObject *>(), second);
+    }
+
+    void middleClickOpensFolderInNewTab_data()
+    {
+        QTest::addColumn<QString>("view");
+        for (const char *mode : {"columns", "list", "grid"})
+            QTest::newRow(mode) << QString::fromLatin1(mode);
+    }
+
+    void middleClickOpensFolderInNewTab()
+    {
+        QFETCH(QString, view);
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkdir("folder"));
+        write(home.filePath("file.txt"), "x");
+        FolioWindowFixture f(home.path(), home.path(), view, QSize(1000, 620), 2);
+        QVERIFY(f.ready);
+        const auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        const auto itemFor = [&](const QString &path) {
+            const QRectF bounds(f.pane->mapToScene(QPointF()), QSizeF(f.pane->width(), f.pane->height()));
+            return findVisibleItem(f.pane, [&](QQuickItem *item) {
+                return item->property("path").toString() == path
+                    && item->metaObject()->indexOfSignal("activated()") >= 0
+                    && bounds.contains(item->mapToScene(QPointF(item->width() / 2, item->height() / 2)));
+            });
+        };
+        QQuickItem *file = nullptr;
+        QTRY_VERIFY((file = itemFor(home.filePath("file.txt"))));
+        f.clickInPane(f.pane, file, Qt::MiddleButton);
+        QCOMPARE(tabs().size(), 1);
+        QCOMPARE(f.backend->path(), home.path());
+        QQuickItem *folder = nullptr;
+        QTRY_VERIFY((folder = itemFor(home.filePath("folder"))));
+        f.clickInPane(f.pane, folder, Qt::MiddleButton);
+        QTRY_COMPARE(tabs().size(), 2);
+        auto *newPane = tabs().at(1).value<QObject *>();
+        QVERIFY(newPane && newPane != f.pane);
+        auto *newBackend = newPane->property("paneBackend").value<Backend *>();
+        QVERIFY(newBackend && newBackend != f.backend);
+        QCOMPARE(newBackend->path(), home.filePath("folder"));
+        QCOMPARE(f.backend->path(), home.path());
+    }
+
+    void middleClickOpensSidebarFolderInNewTab()
+    {
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkdir("Documents"));
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1000, 620), 1);
+        QVERIFY(f.ready);
+        auto *place = findVisibleItem(f.sidebar, [](QQuickItem *item) {
+            return item->property("text").toString() == QStringLiteral("Documents")
+                && item->property("dropPath").isValid();
+        });
+        QVERIFY(place);
+        const QPoint center = place->mapToScene(QPointF(place->width() / 2, place->height() / 2)).toPoint();
+        QTest::mouseClick(f.window, Qt::MiddleButton, Qt::NoModifier, center);
+        const auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        QTRY_COMPARE(tabs().size(), 2);
+        auto *newPane = tabs().at(1).value<QObject *>();
+        QVERIFY(newPane);
+        auto *newBackend = newPane->property("paneBackend").value<Backend *>();
+        QVERIFY(newBackend);
+        QCOMPARE(newBackend->path(), home.filePath("Documents"));
+        QCOMPARE(f.backend->path(), home.path());
+    }
+
     void navigationTabCloseDrainsWorkAndRefusesClash()
     {
         QTemporaryDir home;
@@ -1756,7 +1991,7 @@ private slots:
         QTRY_VERIFY(!picture(index).isEmpty() && picture(index) != before);
     }
 
-    void columnsShowEachFolderInItsOwnOrder()
+    void columnsUseGlobalOrderExceptCurrentOverride()
     {
         QTemporaryDir home;
         QDir(home.path()).mkpath("Downloads/monkey/deep");
@@ -1804,17 +2039,15 @@ private slots:
             found.sort();
             return found;
         };
-        // The cursor on deep, its contents beside it in deep's order; the
-        // folders above in their own.
+        // Navigation cleared earlier overrides, so other columns use the global order
         QTRY_COMPARE(backend.folder()->rowCount(), 1);
         root->setProperty("cursor", 0);
-        QTRY_VERIFY2(orders().contains("deep:size"), qPrintable(orders().join(" ")));
-        QVERIFY(orders().contains("Downloads:modified"));
+        QTRY_VERIFY2(orders().contains("deep:name"), qPrintable(orders().join(" ")));
+        QVERIFY(orders().contains("Downloads:name"));
         QVERIFY(orders().contains(QFileInfo(home.path()).fileName() + ":name"));
-        // A choice in the folder shown reaches the columns as it's made:
-        // deep keeps its own, home its own.
+        // A temporary choice affects the current column, not its neighbours
         backend.chooseSort("oldest");
-        QStringList expected({"Downloads:modified", QFileInfo(home.path()).fileName() + ":name", "deep:size", "monkey:oldest"});
+        QStringList expected({"Downloads:name", QFileInfo(home.path()).fileName() + ":name", "deep:name", "monkey:oldest"});
         expected.sort();
         QTRY_COMPARE(orders(), expected);
     }
@@ -3013,6 +3246,8 @@ private slots:
         backend.navigate(home.filePath("files"));
         QTRY_COMPARE(backend.folder()->count(), 3);
         const QString alpha = home.filePath("files/alpha.txt");
+        QVERIFY(QMetaObject::invokeMethod(pane, "setTemporaryView", Q_ARG(QVariant, QStringLiteral("list"))));
+        QTRY_COMPARE(pane->property("viewMode").toString(), QStringLiteral("list"));
         const QString beta = home.filePath("files/beta.txt");
         const QString gamma = home.filePath("files/gamma.txt");
         QTRY_COMPARE(pane->property("current").toMap().value("path").toString(), alpha);
@@ -3406,6 +3641,8 @@ private slots:
         auto *pane = root->property("paneItem").value<QObject *>();
         backend.navigate(home.filePath("sub"));
         QTRY_COMPARE(backend.folder()->count(), 10);
+        QVERIFY(QMetaObject::invokeMethod(pane, "setTemporaryView", Q_ARG(QVariant, mode)));
+        QTRY_COMPARE(pane->property("viewMode").toString(), mode);
         QVERIFY(QMetaObject::invokeMethod(pane, "focusView"));
 
         QTest::keyClick(window, Qt::Key_End);
@@ -3598,6 +3835,8 @@ private slots:
         auto *pane = root->property("paneItem").value<QObject *>();
         backend.navigate(home.filePath("files"));
         QTRY_COMPARE(backend.folder()->count(), 3);
+        QVERIFY(QMetaObject::invokeMethod(pane, "setTemporaryView", Q_ARG(QVariant, QStringLiteral("list"))));
+        QTRY_COMPARE(pane->property("viewMode").toString(), QStringLiteral("list"));
         QVERIFY(QMetaObject::invokeMethod(pane, "focusView"));
         QTest::keyClick(window, Qt::Key_Down);
         QQuickItem *list = nullptr;
@@ -3917,6 +4156,8 @@ private slots:
         FolderModel *folder = backend.folder();
         backend.navigate(home.filePath("files"));
         QTRY_COMPARE(folder->count(), 1);
+        QVERIFY(QMetaObject::invokeMethod(pane, "setTemporaryView", Q_ARG(QVariant, QStringLiteral("list"))));
+        QTRY_COMPARE(pane->property("viewMode").toString(), QStringLiteral("list"));
         folder->setExpanded(0, true);
         QTRY_COMPARE(folder->count(), 4);
         const auto cursor = [&] { return pane->property("current").toMap().value("path").toString(); };
@@ -6011,6 +6252,8 @@ private slots:
         backend.navigate(home.filePath("files"));
         QTRY_COMPARE(backend.folder()->count(), 1);
         const QString alpha = home.filePath("files/alpha.txt");
+        QVERIFY(QMetaObject::invokeMethod(pane, "setTemporaryView", Q_ARG(QVariant, QStringLiteral("list"))));
+        QTRY_COMPARE(pane->property("viewMode").toString(), QStringLiteral("list"));
         QTRY_COMPARE(pane->property("current").toMap().value("path").toString(), alpha);
 
         const auto findMenu = [&]() -> QObject * {
@@ -7099,15 +7342,14 @@ private slots:
         QVERIFY(sortBtn && sortLoader);
         QVERIFY(!sortLoader->property("active").toBool());
 
-        // 1. Opening SortMenu lazily populates all 5 sort orders + separator + Folders first
-        //    and checks the active order (with Folders first unchecked by default).
+        // The temporary sort menu contains the available orders
         clickItem(f.window, sortBtn);
         QTRY_VERIFY(sortLoader->property("active").toBool());
         QObject *sortMenu = sortLoader->property("item").value<QObject *>();
         QVERIFY(sortMenu);
         QTRY_VERIFY(sortMenu->property("visible").toBool());
         QVERIFY(sortBtn->property("active").toBool());
-        QCOMPARE(sortMenu->property("count").toInt(), 7);
+        QCOMPARE(sortMenu->property("count").toInt(), 5);
 
         const QStringList expectedLabels{"Name", "Kind", "Newest", "Oldest", "Size"};
         for (int i = 0; i < expectedLabels.size(); ++i) {
@@ -7116,10 +7358,6 @@ private slots:
             QCOMPARE(entry->property("text").toString(), expectedLabels.at(i));
             QCOMPARE(entry->property("checked").toBool(), i == 0);
         }
-        QQuickItem *foldersFirstItem = menuItemAt(sortMenu, 6);
-        QVERIFY(foldersFirstItem);
-        QCOMPARE(foldersFirstItem->property("text").toString(), QStringLiteral("Folders first"));
-        QVERIFY(!foldersFirstItem->property("checked").toBool());
 
         // First open positions SortMenu cleanly above sortButton (never overlapping it).
         auto *firstBg = sortMenu->property("background").value<QQuickItem *>();
@@ -7164,19 +7402,24 @@ private slots:
         chooseFromMenu(2, QStringLiteral("modified"), QStringLiteral("sort-newest"), QStringLiteral("Newest first"));
         QTRY_COMPARE(folderNames(), (QStringList{"beta.png", "gamma.txt", "zdir", "alpha.txt"}));
 
-        // Toggling "Folders first" in SortMenu moves zdir to the top in Newest order.
-        clickItem(f.window, sortBtn);
-        clickMenuItem(f.window, sortMenu, 6);
-        QTRY_VERIFY(!sortMenu->property("visible").toBool());
+        // The global menu controls folders-first independently of temporary sorting
+        auto *settingsButton = buttons->findChild<QQuickItem *>(QStringLiteral("displaySettingsButton"));
+        QObject *settingsMenu = buttons->findChild<QObject *>(QStringLiteral("displaySettingsMenu"));
+        QVERIFY(settingsButton && settingsMenu);
+        clickItem(f.window, settingsButton);
+        QTRY_COMPARE(settingsMenu->property("count").toInt(), 4);
+        QCOMPARE(menuItemAt(settingsMenu, 3)->property("text").toString(), QStringLiteral("Folders first"));
+        clickMenuItem(f.window, settingsMenu, 3);
+        QTRY_VERIFY(!settingsMenu->property("visible").toBool());
         QTRY_VERIFY(f.backend->foldersFirst());
         QTRY_COMPARE(folderNames(), (QStringList{"zdir", "beta.png", "gamma.txt", "alpha.txt"}));
 
         // Toggling it back off restores mixed chronological ordering.
-        clickItem(f.window, sortBtn);
-        QTRY_VERIFY(sortMenu->property("visible").toBool());
-        QVERIFY(menuItemAt(sortMenu, 6)->property("checked").toBool());
-        clickMenuItem(f.window, sortMenu, 6);
-        QTRY_VERIFY(!sortMenu->property("visible").toBool());
+        clickItem(f.window, settingsButton);
+        QTRY_VERIFY(settingsMenu->property("visible").toBool());
+        QVERIFY(menuItemAt(settingsMenu, 3)->property("checked").toBool());
+        clickMenuItem(f.window, settingsMenu, 3);
+        QTRY_VERIFY(!settingsMenu->property("visible").toBool());
         QTRY_VERIFY(!f.backend->foldersFirst());
         QTRY_COMPARE(folderNames(), (QStringList{"beta.png", "gamma.txt", "zdir", "alpha.txt"}));
 
@@ -7305,6 +7548,58 @@ private slots:
                                 .arg(menuTopLeft.x()).arg(menuRight).arg(f.window->width())));
         QTest::keyClick(f.window, Qt::Key_Escape);
         QTRY_VERIFY(!sortMenu->property("visible").toBool());
+    }
+
+    void globalDisplayAndTemporaryTabOverrides()
+    {
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkdir("other"));
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("columns"), QSize(1000, 640), 1);
+        QVERIFY(f.ready);
+        auto *buttons = findViewButtons(f.sidebar);
+        auto *gear = buttons->findChild<QQuickItem *>(QStringLiteral("displaySettingsButton"));
+        auto *menu = buttons->findChild<QObject *>(QStringLiteral("displaySettingsMenu"));
+        auto *sortMenu = buttons->findChild<QObject *>(QStringLiteral("defaultSortMenu"));
+        auto *viewMenu = buttons->findChild<QObject *>(QStringLiteral("defaultViewMenu"));
+        QVERIFY(gear && menu && sortMenu && viewMenu);
+        clickItem(f.window, gear);
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QCOMPARE(menuItemAt(menu, 0)->property("text").toString(), QStringLiteral("Sort by"));
+        QCOMPARE(menuItemAt(menu, 1)->property("text").toString(), QStringLiteral("View as"));
+        clickMenuItem(f.window, menu, 0);
+        QTRY_VERIFY(sortMenu->property("opened").toBool());
+        clickMenuItem(f.window, sortMenu, 4);
+        QTRY_COMPARE(f.backend->defaultSort(), QStringLiteral("size"));
+        clickItem(f.window, gear);
+        clickMenuItem(f.window, menu, 1);
+        QTRY_VERIFY(viewMenu->property("opened").toBool());
+        clickMenuItem(f.window, viewMenu, 1);
+        QTRY_COMPARE(f.backend->defaultView(), QStringLiteral("list"));
+        QTRY_COMPARE(f.pane->property("viewMode").toString(), QStringLiteral("list"));
+
+        auto *viewButton = findViewButton(buttons);
+        clickItem(f.window, viewButton);
+        f.backend->chooseSort(QStringLiteral("oldest"));
+        QTRY_COMPARE(f.pane->property("viewMode").toString(), QStringLiteral("grid"));
+        QTest::keyClick(f.window, Qt::Key_T, Qt::ControlModifier);
+        const auto tabs = [&] { return f.window->property("navigation").toMap().value("tabs").toList(); };
+        QTRY_COMPARE(tabs().size(), 2);
+        QObject *second = tabs().at(1).value<QObject *>();
+        auto *secondBackend = second->property("paneBackend").value<Backend *>();
+        QVERIFY(secondBackend);
+        QCOMPARE(second->property("viewMode").toString(), QStringLiteral("list"));
+        QCOMPARE(secondBackend->folder()->sortMode(), QStringLiteral("size"));
+        secondBackend->setDefaultView(QStringLiteral("columns"));
+        secondBackend->setDefaultSort(QStringLiteral("kind"));
+        QVERIFY(f.windows->selectTab(f.window, f.pane));
+        QCOMPARE(f.pane->property("viewMode").toString(), QStringLiteral("grid"));
+        QCOMPARE(f.backend->folder()->sortMode(), QStringLiteral("oldest"));
+        f.backend->navigate(home.filePath("other"));
+        QTRY_COMPARE(f.pane->property("viewMode").toString(), QStringLiteral("columns"));
+        QCOMPARE(f.backend->folder()->sortMode(), QStringLiteral("kind"));
+        f.backend->navigate(home.path());
+        QTRY_COMPARE(f.pane->property("viewMode").toString(), QStringLiteral("columns"));
+        QCOMPARE(f.backend->folder()->sortMode(), QStringLiteral("kind"));
     }
 
     void viewButtonsSplitPaneAndSearchInteraction()
@@ -7859,6 +8154,8 @@ private slots:
         QTRY_COMPARE(backend.path(), home.path());
         backend.navigate(subPath);
         QTRY_COMPARE(backend.folder()->count(), 12);
+        QVERIFY(QMetaObject::invokeMethod(pane, "setTemporaryView", Q_ARG(QVariant, mode)));
+        QTRY_COMPARE(pane->property("viewMode").toString(), mode);
         QVERIFY(QMetaObject::invokeMethod(pane, "focusView"));
 
         // Move to a middle row where both Up and Down can move, then check that
@@ -9198,7 +9495,7 @@ private slots:
         auto *window = qobject_cast<QQuickWindow *>(QGuiApplication::topLevelWindows().last());
         QVERIFY(window);
         const auto close = qScopeGuard([&] { closeAndFlush(window); });
-        window->setProperty("viewMode", "columns");
+        backend->setDefaultView(QStringLiteral("columns"));
         window->resize(900, 500);
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowFocused(window));
@@ -9395,7 +9692,7 @@ private slots:
         QTRY_COMPARE(f.backend->path(), work);
 
         // 6. Grid view: FileTile hover hides on keyboard navigation and cursor frame hides on mouse move.
-        f.window->setProperty("viewMode", QStringLiteral("grid"));
+        f.backend->setDefaultView(QStringLiteral("grid"));
         QMetaObject::invokeMethod(f.pane, "focusView");
         QQuickItem *tileAlpha = nullptr;
         QQuickItem *tileBeta = nullptr;

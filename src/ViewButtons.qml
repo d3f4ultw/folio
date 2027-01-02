@@ -128,6 +128,67 @@ Row {
             }
         }
     }
+    IconButton {
+        id: settingsButton
+        objectName: "displaySettingsButton"
+        quiet: true
+        glyphSize: 13
+        implicitWidth: buttons.buttonSize
+        implicitHeight: buttons.buttonSize
+        focusPolicy: Qt.StrongFocus
+        glyph: "settings"
+        text: qsTr("Default folder display")
+        active: settingsMenu.visible || activeFocus
+        onClicked: settingsMenu.visible ? settingsMenu.close() : buttons.openMenu(settingsMenu, settingsButton)
+
+        FolioMenu {
+            id: settingsMenu
+            objectName: "displaySettingsMenu"
+            closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutsideParent
+
+            FolioMenu {
+                id: defaultSortMenu
+                objectName: "defaultSortMenu"
+                title: qsTr("Sort by")
+                Instantiator {
+                    model: buttons.pane ? buttons.pane.sortOrders : []
+                    delegate: FolioMenuItem {
+                        required property var modelData
+                        text: modelData.label
+                        checked: !!buttons.pane && buttons.pane.paneBackend.defaultSort === modelData.mode
+                        onTriggered: if (buttons.pane) buttons.pane.paneBackend.setDefaultSort(modelData.mode)
+                    }
+                    onObjectAdded: (index, object) => defaultSortMenu.insertItem(index, object)
+                    onObjectRemoved: (index, object) => defaultSortMenu.removeItem(object)
+                }
+            }
+            FolioMenu {
+                id: defaultViewMenu
+                objectName: "defaultViewMenu"
+                title: qsTr("View as")
+                Repeater {
+                    model: [
+                        { mode: "columns", label: qsTr("Columns") },
+                        { mode: "list", label: qsTr("List") },
+                        { mode: "grid", label: qsTr("Grid") }
+                    ]
+                    FolioMenuItem {
+                        required property var modelData
+                        text: modelData.label
+                        checked: !!buttons.pane && buttons.pane.paneBackend.defaultView === modelData.mode
+                        onTriggered: if (buttons.pane) buttons.pane.paneBackend.setDefaultView(modelData.mode)
+                    }
+                }
+            }
+            MenuLine { }
+            FolioMenuItem {
+                text: qsTr("Folders first")
+                checked: !!buttons.pane && buttons.pane.paneBackend.folder.foldersFirst
+                onTriggered: if (buttons.pane)
+                    buttons.pane.paneBackend.setFoldersFirst(!buttons.pane.paneBackend.folder.foldersFirst)
+            }
+        }
+    }
     // Ctrl+F opens the filters from the keyboard, the name field
     // included: the funnel, like the buttons beside it, takes no Tab.
     Shortcut {

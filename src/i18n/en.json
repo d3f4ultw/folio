@@ -592,5 +592,11 @@
   "type a name": "type a name",
   "unknown error": "unknown error",
   "unsupported security scheme": "unsupported security scheme",
-  "“%1” already exists in %2.": "“%1” already exists in %2."
+  "“%1” already exists in %2.": "“%1” already exists in %2.",
+  "Columns": "Columns",
+  "Default folder display": "Default folder display",
+  "Grid": "Grid",
+  "List": "List",
+  "Sort by": "Sort by",
+  "View as": "View as"
 }

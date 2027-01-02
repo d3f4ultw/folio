@@ -40,6 +40,7 @@ Item {
 
     signal clicked(int modifiers)
     signal activated()
+    signal middleClicked()
 
     // Pictures and drawings round their corners with the theme: square on
     // Omarchy's default, softly rounded on themes that round windows.
@@ -236,6 +237,12 @@ Item {
             onTapped: tile.clicked(tap.point.modifiers)
             onDoubleTapped: if (tap.point.modifiers === Qt.NoModifier) tile.activated()
         }
+    }
+
+    TapHandler {
+        acceptedButtons: Qt.MiddleButton
+        enabled: tile.isDir && !!tile.path
+        onTapped: tile.middleClicked()
     }
 
     // A folder's outline: a card with a tab on its top left edge, drawn as

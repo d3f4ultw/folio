@@ -35,6 +35,10 @@ Rectangle {
             pane.startAt(path)
         target.navigate(path)
     }
+    function openFolderTab(path) {
+        if ((typeof chooser === "undefined" || !chooser) && path && pane && pane.host && pane.host.openTabFor)
+            pane.host.openTabFor(pane, path)
+    }
     function finish() {
         if (pane)
             pane.focusView()
@@ -322,6 +326,12 @@ Rectangle {
         onFocusedRowChanged: if (focusedRow) sidebar.reveal(this)
         // Files dropped here go into this folder, or into the trash.
         property string dropPath
+        property string tabPath: dropPath
+        TapHandler {
+            acceptedButtons: Qt.MiddleButton
+            enabled: !!row.tabPath
+            onTapped: sidebar.openFolderTab(row.tabPath)
+        }
         property bool dropTrashes: false
         readonly property bool dropHover: rowDrop.containsDrag
         // Its highlight for the drag, which blinks before the row springs open.
@@ -494,6 +504,7 @@ Rectangle {
                 Accessible.role: Accessible.Button
                 HoverHandler { id: homeHover; cursorShape: Qt.PointingHandCursor }
                 TapHandler { onTapped: sidebar.go(places.home) }
+                TapHandler { acceptedButtons: Qt.MiddleButton; onTapped: sidebar.openFolderTab(places.home) }
             }
             Repeater {
                 id: homeRows
@@ -635,6 +646,7 @@ Rectangle {
                                                                && (!m.volumeKey || !modelData.volumeKey || m.volumeKey === modelData.volumeKey)))
                     rowIndex: sidebar.devicesAt + index
                     dropPath: modelData.system ? "" : modelData.path
+                    tabPath: modelData.path
                     text: modelData.name
                     glyph: eject.visible || mounting ? "" : modelData.icon
                     active: modelData.system ? sidebar.target && sidebar.target.path === "/"
