@@ -48,6 +48,7 @@ Item {
 
     signal clicked(int modifiers)
     signal activated()
+    signal middleClicked()
     signal toggled()
 
     implicitHeight: Math.round(32 * zoom * theme.textScale)
@@ -300,6 +301,12 @@ Item {
             onTapped: row.clicked(tap.point.modifiers)
             onDoubleTapped: if (tap.point.modifiers === Qt.NoModifier) row.activated()
         }
+    }
+
+    TapHandler {
+        acceptedButtons: Qt.MiddleButton
+        enabled: row.isDir && !!row.path && !row.archiveId
+        onTapped: row.middleClicked()
     }
 
     // Like the tiles: dragged, a row is a file for the sidebar or another

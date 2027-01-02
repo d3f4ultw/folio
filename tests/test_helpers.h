@@ -565,7 +565,7 @@ struct FolioWindowFixture {
                                               : windows->findChildren<QQuickWindow *>().first());
         if (!window)
             return;
-        window->setProperty("viewMode", viewMode);
+        leftBackend->setDefaultView(viewMode);
         window->setProperty("settled", true);
         window->resize(size);
         window->show();
@@ -604,7 +604,6 @@ struct FolioWindowFixture {
     ~FolioWindowFixture()
     {
         if (window) {
-            window->setProperty("viewMode", QStringLiteral("columns"));
             window->close();
             [[maybe_unused]] const bool closed = QTest::qWaitFor([&] { return !window; });
             QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);

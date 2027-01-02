@@ -40,6 +40,7 @@ GridView {
 
     // Right-click on an item (selecting it) or on empty space.
     signal contextMenu(var item, string folder, point at)
+    signal openTabRequested(string path)
     TapHandler {
         acceptedButtons: Qt.RightButton
         onTapped: (point) => grid.contextMenu(selecting.menuAt(point), backend.path, point.scenePosition)
@@ -90,5 +91,6 @@ GridView {
         cursor: GridView.isCurrentItem && !selected
         onClicked: (modifiers) => { selecting.click(index, modifiers); grid.forceActiveFocus() }
         onActivated: backend.open(path)
+        onMiddleClicked: grid.openTabRequested(path)
     }
 }

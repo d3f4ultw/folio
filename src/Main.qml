@@ -82,8 +82,6 @@ ApplicationWindow {
             if (activePane) activePane.focusView()
         }
     }
-    // Columns on a first launch; after that, whichever view was used last.
-    property string viewMode: "columns"
     property real zoom: 1
 
     property var navigation: ({ tabs: [], left: null, right: null, active: null })
@@ -183,9 +181,8 @@ ApplicationWindow {
     onActiveChanged: if (active && activePane) activePane.paneBackend.keepWorkingDirectory()
     onActivePaneChanged: if (active && activePane) activePane.paneBackend.keepWorkingDirectory()
 
-    // Remembers the view between launches (~/.config/folio/folio.conf).
+    // Remembers the zoom between launches
     Settings {
-        property alias viewMode: win.viewMode
         property alias zoom: win.zoom
     }
 

@@ -235,6 +235,8 @@ struct SortsCache {
     QString file;
     FileStamp stamp;
     QHash<QString, QString> sorts;
+    QString defaultSort = QStringLiteral("name");
+    QString defaultView = QStringLiteral("columns");
     bool foldersFirst = false;
 };
 
@@ -255,15 +257,23 @@ const SortsCache &cachedSettings(const QString &file) {
     if (stamp.existed) {
         QSettings settings = sortSettings(file);
         cache.sorts = readSorts(settings);
+        cache.defaultSort = settings.value("defaultSort", QStringLiteral("name")).toString();
+        if (!FolderModel::sortModes().contains(cache.defaultSort))
+            cache.defaultSort = QStringLiteral("name");
+        cache.defaultView = settings.value("viewMode", QStringLiteral("columns")).toString();
+        if (cache.defaultView != "columns" && cache.defaultView != "list" && cache.defaultView != "grid")
+            cache.defaultView = QStringLiteral("columns");
         cache.foldersFirst = settings.value("foldersFirst", false).toBool();
     } else {
         cache.sorts.clear();
+        cache.defaultSort = QStringLiteral("name");
+        cache.defaultView = QStringLiteral("columns");
         cache.foldersFirst = false;
     }
     return cache;
 }
 template <typename Mutate>
-void updateSettings(const QString &file, Mutate &&mutate) {
+bool updateSettings(const QString &file, Mutate &&mutate) {
     QSettings settings = sortSettings(file);
     const QString filePath = settings.fileName();
     // QLockFile does not create missing parent folders, so ensure the
@@ -274,23 +284,53 @@ void updateSettings(const QString &file, Mutate &&mutate) {
     // (a file chooser, say) doing the same at once can't undo this choice.
     QLockFile lock(filePath + ".sorts.lock");
     if (!lock.lock())
-        return;
+        return false;
     settings.sync();
     auto sorts = readSorts(settings);
     bool foldersFirst = settings.value("foldersFirst", false).toBool();
     mutate(settings, sorts, foldersFirst);
     settings.sync();
+    if (settings.status() != QSettings::NoError) {
+        sortsCache().file.clear();
+        return false;
+    }
     auto &cache = sortsCache();
     cache.file = filePath;
     cache.stamp = FileStamp::of(filePath);
     cache.sorts = std::move(sorts);
     cache.foldersFirst = foldersFirst;
+    cache.defaultSort = settings.value("defaultSort", QStringLiteral("name")).toString();
+    if (!FolderModel::sortModes().contains(cache.defaultSort))
+        cache.defaultSort = QStringLiteral("name");
+    cache.defaultView = settings.value("viewMode", QStringLiteral("columns")).toString();
+    if (cache.defaultView != "columns" && cache.defaultView != "list" && cache.defaultView != "grid")
+        cache.defaultView = QStringLiteral("columns");
+    return true;
 }
 }
 
 QString Backend::sortFor(const QString &path) {
-    const auto &sorts = cachedSettings(s_settingsFile).sorts;
-    return sorts.contains(path) ? sorts.value(path) : inherited(sorts, path);
+    Q_UNUSED(path)
+    return cachedSettings(s_settingsFile).defaultSort;
+}
+
+QString Backend::defaultView() const {
+    return cachedSettings(s_settingsFile).defaultView;
+}
+
+void Backend::setDefaultView(const QString &view) {
+    if (view != "columns" && view != "list" && view != "grid")
+        return;
+    if (!updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &, bool &) {
+        settings.setValue("viewMode", view);
+    }))
+        return;
+    for (Backend *backend : liveBackends())
+        emit backend->defaultViewChanged();
+}
+
+QString Backend::sortOf(const QString &folderPath) const {
+    return !m_zip && m_temporarySort && folderPath == path() ? m_folder.sortMode() : defaultSort();
 }
 
 bool Backend::foldersFirstDefault() {
@@ -323,18 +363,37 @@ void Backend::chooseSort(const QString &sort) {
     if (!FolderModel::sortModes().contains(sort))
         return;
     m_folder.setSortMode(sort);
+    m_temporarySort = true;
     if (m_zip)
         m_zipSort = sort;
-    else if (!path().isEmpty())
-        rememberSort(path(), sort);
     ++m_sortsRevision;
     emit sortsChanged();
+}
+
+void Backend::syncDefaultSort(const QString &sort) {
+    for (Backend *backend : liveBackends()) {
+        if (!backend->m_temporarySort) {
+            backend->m_folder.setSortMode(sort);
+            backend->m_zipSort = sort;
+        }
+        ++backend->m_sortsRevision;
+        emit backend->sortsChanged();
+    }
+}
+
+void Backend::setDefaultSort(const QString &sort) {
+    if (!FolderModel::sortModes().contains(sort))
+        return;
+    if (updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &, bool &) {
+        settings.setValue("defaultSort", sort);
+    }))
+        syncDefaultSort(sort);
 }
 
 void Backend::syncFoldersFirst(bool foldersFirst, Backend *skip) {
     for (Backend *b : liveBackends()) {
         const bool notifyPreview = b->previewing() && !b->m_zipPreview && b->m_folder.foldersFirst() != foldersFirst;
-        if (b != skip && !(b->m_zip && b->m_zipFoldersFirst.has_value()))
+        if (b != skip)
             b->m_folder.setFoldersFirst(foldersFirst);
         if (notifyPreview)
             b->m_preview.write(foldersFirst ? "folders-first 1\n" : "folders-first 0\n");
@@ -342,16 +401,11 @@ void Backend::syncFoldersFirst(bool foldersFirst, Backend *skip) {
 }
 
 void Backend::setFoldersFirst(bool foldersFirst) {
-    if (m_zip) {
-        m_zipFoldersFirst = foldersFirst;
-        m_folder.setFoldersFirst(foldersFirst);
-        return;
-    }
-    updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &, bool &stored) {
+    if (updateSettings(s_settingsFile, [&](QSettings &settings, QHash<QString, QString> &, bool &stored) {
         stored = foldersFirst;
         settings.setValue("foldersFirst", foldersFirst);
-    });
-    syncFoldersFirst(foldersFirst);
+    }))
+        syncFoldersFirst(foldersFirst);
 }
 
 void Backend::navigate(const QString &path, bool selectFirst) {
@@ -401,8 +455,11 @@ bool Backend::go(const QString &path, bool record, Arrival arrival, const QStrin
     });
     const bool ff = foldersFirstDefault();
     const bool previewChanged = previewing() && !m_zipPreview && m_folder.foldersFirst() != ff;
+    const bool changedFolder = m_zip || clean != this->path();
     leaveArchive();
-    m_folder.setPath(clean, sortFor(clean), ff);
+    if (changedFolder)
+        m_temporarySort = false;
+    m_folder.setPath(clean, m_temporarySort ? m_folder.sortMode() : defaultSort(), ff);
     if (previewChanged)
         m_preview.write(ff ? "folders-first 1\n" : "folders-first 0\n");
     syncFoldersFirst(ff, this);
@@ -418,6 +475,9 @@ void Backend::keepWorkingDirectory() {
     moveWorkingDirectory();
     // Pick up any foldersFirst change written by another Folio process (e.g. a file chooser).
     syncFoldersFirst(foldersFirstDefault());
+    syncDefaultSort(defaultSort());
+    for (Backend *backend : liveBackends())
+        emit backend->defaultViewChanged();
 }
 
 void Backend::moveWorkingDirectory() {

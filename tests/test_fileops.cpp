@@ -19,6 +19,7 @@
 #include <random>
 #include <sys/inotify.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 
 #include "filemanager1.h"
@@ -604,67 +605,193 @@ private slots:
         QVERIFY(model.get(0).value("folderSizeState").toString() == "known");
     }
 
-    void foldersRememberTheirOrderAndPassItDown()
+    void globalSortAndTemporaryFolderOrder()
     {
         QTemporaryDir home;
-        for (const char *dir : {"Downloads/monkey/deep", "Downloads/zebra", "Music"})
-            QDir(home.path()).mkpath(dir);
-        const QString downloads = home.filePath("Downloads"), monkey = home.filePath("Downloads/monkey");
-        Backend backend(home.path());
-        backend.navigate(downloads);
-        QCOMPARE(backend.folder()->sortMode(), QString("name"));
-        backend.chooseSort("modified");
+        QVERIFY(home.isValid());
+        QVERIFY(QDir(home.path()).mkpath("Downloads/monkey"));
+        const QString downloads = home.filePath("Downloads");
+        const QString monkey = home.filePath("Downloads/monkey");
+        const QString settingsFile = slotConfig->filePath("folio.conf");
+        {
+            QSettings settings(settingsFile, QSettings::IniFormat);
+            settings.beginWriteArray("sorts", 1);
+            settings.setArrayIndex(0);
+            settings.setValue("path", downloads);
+            settings.setValue("sort", "oldest");
+            settings.endArray();
+            settings.sync();
+        }
 
-        // The folders inside take it, however deep; the ones beside don't.
-        backend.navigate(monkey);
-        QCOMPARE(backend.folder()->sortMode(), QString("modified"));
-        backend.navigate(monkey + "/deep");
-        QCOMPARE(backend.folder()->sortMode(), QString("modified"));
-        backend.navigate(home.filePath("Music"));
-        QCOMPARE(backend.folder()->sortMode(), QString("name"));
-        backend.navigate(home.path());
-        QCOMPARE(backend.folder()->sortMode(), QString("name"));
-
-        // A folder inside can have its own, which its parent's doesn't undo.
-        backend.navigate(monkey);
-        backend.chooseSort("size");
-        backend.navigate(downloads);
-        QCOMPARE(backend.folder()->sortMode(), QString("modified"));
-        backend.chooseSort("kind");
-        backend.navigate(home.filePath("Downloads/zebra"));
-        QCOMPARE(backend.folder()->sortMode(), QString("kind"));
-        backend.back();
-        backend.back();
-        QCOMPARE(backend.path(), monkey);
-        QCOMPARE(backend.folder()->sortMode(), QString("size"));
-        QCOMPARE(Backend::sortFor(monkey + "/deep"), QString("size"));
-
-        // Kept for the next launch, and for every window: another pane
-        // arrives in the same orders.
-        Backend other(home.path());
-        other.navigate(monkey + "/deep");
-        QCOMPARE(other.folder()->sortMode(), QString("size"));
-
-        // Put back in its parent's order, a folder follows the parent again.
-        backend.chooseSort("kind");
-        backend.navigate(downloads);
-        backend.chooseSort("oldest");
-        QCOMPARE(Backend::sortFor(monkey), QString("oldest"));
-
-        // Choosing the order a folder already has, now its parent's too,
-        // frees it to follow the parent.
-        backend.navigate(monkey);
-        backend.chooseSort("size");
-        backend.navigate(downloads);
-        backend.chooseSort("size");
-        backend.navigate(monkey);
-        backend.chooseSort("size");
-        backend.navigate(downloads);
-        backend.chooseSort("name");
-        QCOMPARE(Backend::sortFor(monkey), QString("name"));
+        Backend first(home.path()), second(home.path());
+        first.navigate(downloads);
+        second.navigate(monkey);
+        QCOMPARE(first.folder()->sortMode(), QString("name"));
+        QCOMPARE(second.folder()->sortMode(), QString("name"));
+        first.setDefaultSort("kind");
+        QCOMPARE(first.folder()->sortMode(), QString("kind"));
+        QCOMPARE(second.folder()->sortMode(), QString("kind"));
+        first.chooseSort("size");
+        QCOMPARE(first.folder()->sortMode(), QString("size"));
+        QCOMPARE(second.folder()->sortMode(), QString("kind"));
+        second.setDefaultSort("modified");
+        QCOMPARE(first.folder()->sortMode(), QString("size"));
+        QCOMPARE(second.folder()->sortMode(), QString("modified"));
+        QCOMPARE(first.sortOf(downloads), QString("size"));
+        QCOMPARE(first.sortOf(monkey), QString("modified"));
+        first.navigate(downloads);
+        QCOMPARE(first.folder()->sortMode(), QString("size"));
+        first.navigate(home.filePath("missing"));
+        QCOMPARE(first.folder()->sortMode(), QString("size"));
+        first.navigate(monkey);
+        QCOMPARE(first.folder()->sortMode(), QString("modified"));
+        first.navigate(downloads);
+        QCOMPARE(first.folder()->sortMode(), QString("modified"));
+        Backend fresh(home.path());
+        fresh.navigate(downloads);
+        QCOMPARE(fresh.folder()->sortMode(), QString("modified"));
+        fresh.setDefaultSort("invalid");
+        QCOMPARE(fresh.defaultSort(), QString("modified"));
+        fresh.setDefaultView("grid");
+        QCOMPARE(first.defaultView(), QString("grid"));
+        QCOMPARE(second.defaultView(), QString("grid"));
+        fresh.setDefaultView("invalid");
+        QCOMPARE(fresh.defaultView(), QString("grid"));
+        QSettings settings(settingsFile, QSettings::IniFormat);
+        QCOMPARE(settings.beginReadArray("sorts"), 1);
+        settings.setArrayIndex(0);
+        QCOMPARE(settings.value("path").toString(), downloads);
+        QCOMPARE(settings.value("sort").toString(), QString("oldest"));
+        settings.endArray();
     }
 
-    void foldersRememberOrderWhenSettingsDirDoesNotExist()
+    void globalDisplaySettingsAcrossProcesses()
+    {
+        const QByteArray role = qgetenv("FOLIO_TEST_SETTINGS_ROLE");
+        if (!role.isEmpty()) {
+            Backend::setSettingsFile(QString::fromLocal8Bit(qgetenv("FOLIO_TEST_SETTINGS_FILE")));
+            Backend backend;
+            if (role == "write") {
+                backend.setDefaultSort("size");
+                backend.setDefaultView("grid");
+                backend.setFoldersFirst(true);
+            } else {
+                QCOMPARE(backend.defaultSort(), QString("size"));
+                QCOMPARE(backend.defaultView(), QString("grid"));
+                QVERIFY(backend.foldersFirst());
+            }
+            return;
+        }
+
+        QTemporaryDir isolated;
+        QVERIFY(isolated.isValid());
+        const QString settingsFile = isolated.filePath("folio.conf");
+        const auto run = [&](const char *childRole) {
+            QProcess process;
+            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+            environment.insert("FOLIO_TEST_SETTINGS_ROLE", QString::fromLatin1(childRole));
+            environment.insert("FOLIO_TEST_SETTINGS_FILE", settingsFile);
+            process.setProcessEnvironment(environment);
+            process.start(QCoreApplication::applicationFilePath(), {"globalDisplaySettingsAcrossProcesses"});
+            if (!process.waitForStarted() || !process.waitForFinished(30000)) {
+                process.kill();
+                process.waitForFinished();
+                return false;
+            }
+            if (process.exitStatus() != QProcess::NormalExit || process.exitCode() != 0) {
+                qWarning().noquote() << process.readAllStandardOutput() << process.readAllStandardError();
+                return false;
+            }
+            return true;
+        };
+        QVERIFY(run("write"));
+        QVERIFY(run("read"));
+    }
+
+    void displaySettingsConcurrentProcessesUseSharedLock()
+    {
+        const QByteArray role = qgetenv("FOLIO_TEST_LOCK_ROLE");
+        if (!role.isEmpty()) {
+            Backend::setSettingsFile(QString::fromLocal8Bit(qgetenv("FOLIO_TEST_LOCK_FILE")));
+            Backend backend;
+            if (role == "sort")
+                backend.setDefaultSort("size");
+            else if (role == "view")
+                backend.setDefaultView("grid");
+            else
+                backend.setFoldersFirst(true);
+            return;
+        }
+
+        QTemporaryDir isolated;
+        QVERIFY(isolated.isValid());
+        const QString settingsFile = isolated.filePath("folio.conf");
+        const QString lockPath = settingsFile + ".sorts.lock";
+        QLockFile lock(lockPath);
+        QVERIFY(lock.tryLock());
+        const int watch = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+        QVERIFY(watch >= 0);
+        const auto closeWatch = qScopeGuard([watch] { close(watch); });
+        QVERIFY(inotify_add_watch(watch, QFile::encodeName(lockPath).constData(), IN_OPEN) >= 0);
+        QProcess sort, view, folders;
+        const auto start = [&](QProcess &child, const char *childRole) {
+            QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+            environment.insert("FOLIO_TEST_LOCK_ROLE", QString::fromLatin1(childRole));
+            environment.insert("FOLIO_TEST_LOCK_FILE", settingsFile);
+            child.setProcessEnvironment(environment);
+            child.start(QCoreApplication::applicationFilePath(), {"displaySettingsConcurrentProcessesUseSharedLock"});
+            return child.waitForStarted();
+        };
+        const auto observedLockOpen = [&] {
+            pollfd ready{watch, POLLIN, 0};
+            if (poll(&ready, 1, 10000) <= 0)
+                return false;
+            alignas(inotify_event) char events[4096];
+            const ssize_t bytes = read(watch, events, sizeof(events));
+            for (ssize_t offset = 0; offset < bytes;) {
+                const auto *event = reinterpret_cast<const inotify_event *>(events + offset);
+                if (event->mask & IN_OPEN)
+                    return true;
+                offset += sizeof(inotify_event) + event->len;
+            }
+            return false;
+        };
+        const auto stopAndDrain = [&](QProcess &child) {
+            const pid_t pid = child.processId();
+            if (kill(pid, SIGSTOP) != 0)
+                return false;
+            int status = 0;
+            if (waitpid(pid, &status, WUNTRACED) != pid || !WIFSTOPPED(status))
+                return false;
+            char pending[4096];
+            while (read(watch, pending, sizeof(pending)) > 0) {}
+            return true;
+        };
+        QVERIFY(start(sort, "sort"));
+        QVERIFY(observedLockOpen());
+        QVERIFY(stopAndDrain(sort));
+        QVERIFY(start(view, "view"));
+        QVERIFY(observedLockOpen());
+        QVERIFY(stopAndDrain(view));
+        QVERIFY(start(folders, "folders"));
+        QVERIFY(observedLockOpen());
+        QVERIFY(stopAndDrain(folders));
+        QVERIFY(!QFileInfo::exists(settingsFile));
+        lock.unlock();
+        for (QProcess *child : {&sort, &view, &folders})
+            QCOMPARE(kill(child->processId(), SIGCONT), 0);
+        for (QProcess *child : {&sort, &view, &folders}) {
+            QVERIFY(child->waitForFinished(30000));
+            QCOMPARE(child->exitStatus(), QProcess::NormalExit);
+            QCOMPARE(child->exitCode(), 0);
+        }
+        QSettings settings(settingsFile, QSettings::IniFormat);
+        QCOMPARE(settings.value("defaultSort").toString(), QString("size"));
+        QCOMPARE(settings.value("viewMode").toString(), QString("grid"));
+        QVERIFY(settings.value("foldersFirst").toBool());
+    }
+
+    void globalSortCreatesMissingSettingsDirectory()
     {
         QTemporaryDir home, freshSettings;
         QVERIFY(home.isValid());
@@ -683,7 +810,7 @@ private slots:
         Backend backend(home.path());
         backend.navigate(downloads);
         QCOMPARE(backend.folder()->sortMode(), QString("name"));
-        backend.chooseSort("modified");
+        backend.setDefaultSort("modified");
         QVERIFY(QFileInfo::exists(missingDirSettings));
         QCOMPARE(Backend::sortFor(downloads), QString("modified"));
 

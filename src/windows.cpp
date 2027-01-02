@@ -191,7 +191,7 @@ bool Windows::openTab(QObject *window, QObject *origin, const QString &folder) {
     const bool useHome = folder.isEmpty() && !QFileInfo(path).isDir();
     if (!folder.isEmpty() && !QDir::isAbsolutePath(path))
         return false;
-    Pane primary = makePane(w->context, false, {{"viewMode", window->property("viewMode")}, {"zoom", window->property("zoom")}});
+    Pane primary = makePane(w->context, false, {{"zoom", window->property("zoom")}});
     if (!primary.item)
         return false;
     primary.backend->navigate(useHome ? QDir::homePath() : path);
@@ -281,9 +281,8 @@ QObject *Windows::openSplit(QObject *window, const QString &folder) {
     if (current.split.item)
         return current.split.item;
     const auto origin = current.main.item;
-    const auto viewMode = origin->property("viewMode");
     const auto zoom = origin->property("zoom");
-    Pane pane = makePane(w->context, w->choosing, {{"closable", true}, {"viewMode", viewMode}, {"zoom", zoom}});
+    Pane pane = makePane(w->context, w->choosing, {{"closable", true}, {"zoom", zoom}});
     if (!pane.item)
         return nullptr;
     pane.backend->navigate(folder);

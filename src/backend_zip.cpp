@@ -433,9 +433,15 @@ void Backend::commitArchive(Catalog catalog, int node, int historyIndex, const Q
     m_pendingSelection = selection;
     m_arrival = selection.isEmpty() ? Arrival::First : Arrival::LeftBehind;
     setMessage({});
+    const bool changedFolder = !m_zip || m_zip->outerPath() != catalog->outerPath()
+        || m_zip->nodes().at(m_zipDirectory).path != catalog->nodes().at(node).path;
+    if (changedFolder) {
+        m_temporarySort = false;
+        m_zipSort = defaultSort();
+    }
     m_zip = std::move(catalog);
     m_zipDirectory = node;
-    m_folder.setArchive(m_zip, node, m_zipSort, m_zipFoldersFirst.value_or(foldersFirstDefault()));
+    m_folder.setArchive(m_zip, node, m_zipSort, foldersFirstDefault());
     emit pathChanged();
     emit placeChanged();
     emit historyChanged();

@@ -1,7 +1,6 @@
 import QtQuick
 
-// The orders a folder can be in, plus whether folders group ahead of files
-// (off by default, like macOS Finder). Ctrl+S steps through the orders from the keyboard.
+// The temporary order for the current folder
 FolioMenu {
     id: sortMenu
 
@@ -20,13 +19,5 @@ FolioMenu {
         }
         onObjectAdded: (index, object) => sortMenu.insertItem(index, object)
         onObjectRemoved: (index, object) => sortMenu.removeItem(object)
-    }
-
-    MenuLine { }
-
-    FolioMenuItem {
-        text: qsTr("Folders first")
-        checked: !!sortMenu.target && sortMenu.target.folder.foldersFirst
-        onTriggered: if (sortMenu.target) sortMenu.target.setFoldersFirst(!sortMenu.target.folder.foldersFirst)
     }
 }

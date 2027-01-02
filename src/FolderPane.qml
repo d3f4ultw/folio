@@ -53,10 +53,9 @@ FocusScope {
     // The columns' details column, while it shows a file, for Tab to reach.
     readonly property var details: view.item && view.item.details ? view.item.details : null
 
-    // Each pane has its own view. The window's own pane is the one
-    // remembered between launches; the right pane of a split starts with
-    // the view of the pane it was split from.
-    property string viewMode: host ? host.viewMode : "columns"
+    // A view override belongs to this pane until it navigates elsewhere
+    property string viewMode: backend.defaultView
+    property string viewOverridePath: ""
     readonly property string displayedViewMode: backend.archiveLocation ? "list" : viewMode
     readonly property bool localEffects: !backend.archiveLocation
     onLocalEffectsChanged: {
@@ -70,15 +69,12 @@ FocusScope {
         else if (localEffects && item.path)
             backend.open(item.path)
     }
-    onViewModeChanged: if (host && tabShown && !closable && localEffects) host.viewMode = viewMode
     // How big the grid's tiles are, in steps (Ctrl+= / Ctrl+- / Ctrl+0, or
-    // Ctrl+scroll), shared and remembered the same way as the view.
+    // Ctrl+scroll), shared and remembered between launches
     property real zoom: host ? host.zoom : 1
     onZoomChanged: if (host && tabShown && !closable) host.zoom = zoom
     function retainAppearance() {
-        const mode = viewMode
         const scale = zoom
-        viewMode = mode
         zoom = scale
     }
     readonly property var zoomSteps: [0.75, 1, 1.25, 1.5, 2]
@@ -89,7 +85,15 @@ FocusScope {
     function cycleView() {
         if (!localEffects)
             return
-        viewMode = viewMode === "columns" ? "list" : viewMode === "list" ? "grid" : "columns"
+        setTemporaryView(viewMode === "columns" ? "list" : viewMode === "list" ? "grid" : "columns")
+    }
+    function setTemporaryView(mode) {
+        viewOverridePath = backend.path
+        viewMode = mode
+    }
+    function resetView() {
+        viewOverridePath = ""
+        viewMode = Qt.binding(() => backend.defaultView)
     }
 
     // The cursor's item, carried across a switch of view and a re-read of
@@ -374,9 +378,9 @@ FocusScope {
     // Pins the selected folder, or the folder being shown when a file is
     // selected; pressed again, unpins it.
     Shortcut { sequence: "Ctrl+P"; enabled: pane.viewKeys && pane.localEffects && !pane.inView; onActivated: pane.togglePin(pane.current.isDir ? pane.current.path : backend.path) }
-    Shortcut { sequence: "Ctrl+1"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.viewMode = "columns" }
-    Shortcut { sequence: "Ctrl+2"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.viewMode = "list" }
-    Shortcut { sequence: "Ctrl+3"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.viewMode = "grid" }
+    Shortcut { sequence: "Ctrl+1"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.setTemporaryView("columns") }
+    Shortcut { sequence: "Ctrl+2"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.setTemporaryView("list") }
+    Shortcut { sequence: "Ctrl+3"; enabled: pane.viewKeys && pane.localEffects; onActivated: pane.setTemporaryView("grid") }
     Shortcut { sequences: [StandardKey.ZoomIn, "Ctrl+="]; enabled: pane.viewKeys; onActivated: pane.zoomBy(1) }
     Shortcut { sequences: [StandardKey.ZoomOut]; enabled: pane.viewKeys; onActivated: pane.zoomBy(-1) }
     Shortcut { sequence: "Ctrl+0"; enabled: pane.viewKeys; onActivated: pane.zoom = 1 }
@@ -422,6 +426,8 @@ FocusScope {
     Connections {
         target: backend
         function onPathChanged() {
+            if (pane.viewOverridePath !== backend.path)
+                pane.resetView()
             if (dialogLoader.item && dialogLoader.item.creating)
                 dialogLoader.item.close()
         }
@@ -440,6 +446,12 @@ FocusScope {
     Connections {
         target: view.item
         function onContextMenu(item, folder, at) { pane.focusView(); pane.showFileMenu(item, folder, null, at) }
+        function onOpenTabRequested(path) {
+            if (!chooser && pane.localEffects && pane.host && pane.host.openTabFor) {
+                pane.focusView()
+                pane.host.openTabFor(pane, path)
+            }
+        }
         function onCursorLetGo() { pane.cursorLetGo = true }
         // The cursor's item is remembered as the cursor moves, and once the
         // folder's loaded has placed it. Not when a re-read leaves the cursor

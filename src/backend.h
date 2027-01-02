@@ -42,6 +42,8 @@ class Backend : public QObject {
     // Changes whenever an order is chosen, for what shows other folders
     // than the one shown (the columns) to look their orders up again.
     Q_PROPERTY(int sortsRevision READ sortsRevision NOTIFY sortsChanged)
+    Q_PROPERTY(QString defaultSort READ defaultSort NOTIFY sortsChanged)
+    Q_PROPERTY(QString defaultView READ defaultView NOTIFY defaultViewChanged)
     Q_PROPERTY(QVariantMap details READ details NOTIFY detailsChanged)
     Q_PROPERTY(bool describing READ describing NOTIFY describingChanged)
     // True while go() is updating the folder and breadcrumbs together, so
@@ -64,22 +66,21 @@ public:
     void setFileOps(FileOps *fileOps) { m_fileOps = fileOps; }
 
     FolderModel *folder() { return &m_folder; }
-    // The order each folder was last put in, kept in Folio's settings: a
-    // folder without one of its own takes its nearest parent's, so sorting
-    // ~/Downloads by date sorts the folders inside it the same way.
-    // Tests keep theirs in a file of their own.
+    // Legacy per-folder records remain in settings but no longer determine the default
     static QString sortFor(const QString &path);
     static void rememberSort(const QString &path, const QString &sort);
+    QString defaultSort() const { return sortFor({}); }
+    QString defaultView() const;
     static bool foldersFirstDefault();
     static void setSettingsFile(const QString &file) { s_settingsFile = file; }
-    // The order chosen for the folder shown, from the sort menu or S:
-    // remembered even when it's the one already in use, which can free
-    // the folder to follow its parent again.
+    // A temporary order belongs to the current folder until navigation
     Q_INVOKABLE void chooseSort(const QString &sort);
+    Q_INVOKABLE void setDefaultSort(const QString &sort);
+    Q_INVOKABLE void setDefaultView(const QString &view);
     bool foldersFirst() const { return m_folder.foldersFirst(); }
     Q_INVOKABLE void setFoldersFirst(bool foldersFirst);
     // Each column of the columns view in its own folder's order.
-    Q_INVOKABLE QString sortOf(const QString &path) const { return sortFor(path); }
+    Q_INVOKABLE QString sortOf(const QString &path) const;
     Mounter *mounter() { return &m_mounter; }
     QString path() const { return m_folder.path(); }
     bool archiveLocation() const { return bool(m_zip); }
@@ -192,6 +193,7 @@ public:
 
 signals:
     void sortsChanged();
+    void defaultViewChanged();
     void pathChanged();
     void archiveLoadingChanged();
     void placeChanged();
@@ -267,7 +269,7 @@ private:
     quint64 m_zipRequest = 0;
     int m_zipDirectory = 0;
     QString m_zipSort = QStringLiteral("name");
-    std::optional<bool> m_zipFoldersFirst;
+    bool m_temporarySort = false;
     QString m_message;
     QString m_notice;
     QTimer m_noticeTimer;
@@ -320,4 +322,5 @@ private:
     static inline Backend *s_working = nullptr;
     void moveWorkingDirectory();
     static void syncFoldersFirst(bool foldersFirst, Backend *skip = nullptr);
+    static void syncDefaultSort(const QString &sort);
 };
